@@ -76,17 +76,60 @@ fun simp_rule_may_loop (cfg: config) ctxt prop =
          andalso (not (#only_check_local cfg) orelse has_local)
       end
 
+(* rule, a conditional meta equation, instantiated to rewrite ct, its conditions
+   proved as the simplifier's tactics prove them (solve_all_tac and
+   generic_simp_tac in Pure/simplifier.ML); NONE also when the proof leaves an
+   instance that the simplifier would not take (rewritec, mk_procrule): it
+   instantiated a variable of ct, or left one on the right-hand side only.
+   ct is eta-contracted, as the simplifier hands it to a simproc *)
+fun prove_conditions ctxt rule ct =
+  let
+    val rule' = Thm.incr_indexes (Thm.maxidx_of_cterm ct + 1) rule
+    val lhs = Thm.dest_equals_lhs (Drule.strip_imp_concl (Thm.cprop_of rule'))
+    val (unsafe_solvers, _) = Simplifier.solvers ctxt
+    val subgoal_tac = Simplifier.subgoal_tac (Simplifier.set_solvers unsafe_solvers ctxt)
+    fun rewrites th =
+      let val (lhs', rhs') = Logic.dest_equals (Thm.prop_of th) in
+        Envir.eta_contract lhs' aconv Thm.term_of ct andalso
+        subset (op =) (Term.add_vars rhs' [], Term.add_vars lhs' []) andalso
+        subset (op =) (Term.add_tvars rhs' [], Term.add_tvars lhs' [])
+      end
+  in
+    Thm.instantiate_beta (Thm.match (lhs, ct)) rule'
+    |> SINGLE (DEPTH_SOLVE ((subgoal_tac THEN_ALL_NEW K no_tac) 1))
+    |> Option.map (Drule.flexflex_unique (SOME ctxt))
+    |> Option.mapPartial (Option.filter rewrites)
+  end handle Pattern.MATCH => NONE
+
+(* A rule counts as used once it rewrites; a conditional one only when its
+   conditions are proved, and a failed proof of conditions gives back what it
+   used.  Inside one outermost proof of conditions each conditional rule is
+   tried at most once (tried), at the first of its redexes met there, or the
+   attempts grow with the factorial of the number of rules *)
 fun thms_to_once_simprocs ctxt (thms: thm list) : simproc list =
   let
     val meta_rules = maps (Raw_Simplifier.mksimps ctxt) thms
+    val used = Unsynchronized.ref ([] : int list)
+    val tried = Unsynchronized.ref ([] : int list)
     fun mk_once (i, rule) =
       let
-        val fired = Unsynchronized.ref false
         val (lhs, _) = Logic.dest_equals
               (Logic.strip_imp_concl (Thm.prop_of rule))
-        fun proc _ _ =
-          if !fired then NONE
-          else (fired := true; SOME rule)
+        fun proc ctxt ct =
+          if member (op =) (!used) i orelse member (op =) (!tried) i then NONE
+          else if Thm.no_prems rule then (used := i :: !used; SOME rule)
+          else
+            let
+              val saved = !used
+              val result =
+                if null (!tried)
+                then Unsynchronized.setmp tried [i] (prove_conditions ctxt rule) ct
+                else (tried := i :: !tried; prove_conditions ctxt rule ct)
+            in
+              (case result of
+                NONE => (used := saved; NONE)
+              | some => (used := i :: !used; some))
+            end
       in
         SOME (Simplifier.make_simproc ctxt
           { name = "once_simproc_" ^ string_of_int i,
