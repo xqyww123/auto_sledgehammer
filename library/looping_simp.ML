@@ -3,12 +3,13 @@ signature LOOPING_SIMP = sig
                  schematize_local_frees: bool}
   val simp_rule_may_loop : config -> Proof.context -> term -> bool
   val thms_to_once_simprocs : Proof.context -> thm list -> simproc list
+  val add_once_simprocs : thm list -> Proof.context -> Proof.context
 
-  (* Pre-process a list of (name, thm) facts: remove looping simp rules and
-     install them as once-firing simprocs in the returned context.
-     Non-equation facts and non-looping equations pass through unchanged. *)
-  val pass_looping_simps : config -> Proof.context -> (string * thm) list
-                         -> (string * thm) list * Proof.context
+  (* Split a list of (name, thm) facts into the looping simp rules, which a
+     proof text installs as once-firing simprocs with the method once_simprocs,
+     and the safe ones: non-equation facts and non-looping equations. *)
+  val split_looping_simps : config -> Proof.context -> (string * thm) list
+                          -> {safe: (string * thm) list, looping: (string * thm) list}
 end
 
 structure Looping_Simp : LOOPING_SIMP = struct
@@ -96,12 +97,26 @@ fun thms_to_once_simprocs ctxt (thms: thm list) : simproc list =
       end handle TERM _ => NONE
   in map_filter I (map_index mk_once meta_rules) end
 
-fun pass_looping_simps cfg ctxt facts =
+fun add_once_simprocs thms ctxt =
+  fold Simplifier.add_proc (thms_to_once_simprocs ctxt thms) ctxt
+
+fun split_looping_simps cfg ctxt facts =
   let
     val (looping, safe) = List.partition (fn (_, th) =>
         simp_rule_may_loop cfg ctxt (Thm.prop_of th)) facts
-    val simprocs = thms_to_once_simprocs ctxt (map snd looping)
-    val ctxt' = fold Simplifier.add_proc simprocs ctxt
-  in (safe, ctxt') end
+  in {safe = safe, looping = looping} end
+
+(* "once_simprocs thms in \<open>m\<close>": m in the context with the once-firing simprocs
+   of thms, made anew at each run; shaped like the method use, but it extends the
+   context and passes the facts through.  A method after another in a sequence is
+   made in the context of the sequence, not in what the one before gives, so a
+   method that only changes the context would not do *)
+val _ = Theory.setup (
+  Method.setup \<^binding>\<open>once_simprocs\<close>
+    (Attrib.thms -- (Scan.lift (Parse.$$$ "in") |-- Method.text_closure) >>
+      (fn (thms, text) => fn ctxt => fn facts =>
+        Method.evaluate_runtime text (add_once_simprocs thms ctxt) facts))
+    "a method with the simp rules as simprocs that fire once each"
+)
 
 end

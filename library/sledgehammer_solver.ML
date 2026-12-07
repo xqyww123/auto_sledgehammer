@@ -1260,17 +1260,21 @@ fun facts_as_mepo_lazy_facts local_only ctxt =
     maps (fn (name0, ths) =>
       let val n = length ths
           val extern_name = Facts.extern ctxt local_facts name0
+          val quoted_name = Phi_Help.quote_fact extern_name
       in map_index (fn (j, th0) =>
         let
           val th = transfer th0
           val get_name = fn () =>
             if name0 = "" then Sledgehammer_Fact.cartouche_thm ctxt th
-            else if n > 1 then extern_name ^ "(" ^ string_of_int (j + 1) ^ ")"
-            else extern_name
+            else if n > 1 then quoted_name ^ "(" ^ string_of_int (j + 1) ^ ")"
+            else quoted_name
           val stature = (ATP_Problem_Generate.Local, ATP_Problem_Generate.General)
         in ((get_name, stature), th) : Sledgehammer_Fact.lazy_fact
         end
-      ) ths end
+      ) ths
+      (*a hidden fact has no name that a method text could refer to*)
+      |> (name0 <> "" andalso Long_Name.is_hidden extern_name) ? K []
+      end
     ) named_locals
     |> filter_out (fn (_, th) => is_of_class_thm th)  (* drop OFCLASS lemmas *)
   end
@@ -1290,67 +1294,75 @@ val mepo_dummy_params = {
   preplay_timeout = Time.fromSeconds 1, expect = "", cache_dir = NONE
 } : Sledgehammer_Prover.params
 
+(* The clause of fastforce that adds (add = true) or deletes a fact of this kind,
+   with the attribute that the clause applies (clasimp_modifiers).  A fact of
+   unknown kind is added as a simp rule, and so deleted as one *)
+fun clause_of true T_SIMP = ("simp", Simplifier.simp_add)
+  | clause_of true T_UNKNOWN = ("simp", Simplifier.simp_add)
+  | clause_of true T_INTRO = ("intro", Classical.unsafe_intro NONE)
+  | clause_of true T_ELIM = ("elim", Classical.unsafe_elim NONE)
+  | clause_of true T_DEST = ("dest", Classical.unsafe_dest NONE)
+  | clause_of true T_CONG = ("cong", Simplifier.cong_add)
+  | clause_of true T_SPLIT = ("split", Simplifier.attrib Splitter.add_split)
+  | clause_of true T_IFF = ("iff", Clasimp.iff_add)
+  | clause_of false T_SIMP = ("simp del", Simplifier.simp_del)
+  | clause_of false T_UNKNOWN = ("simp del", Simplifier.simp_del)
+  | clause_of false T_CONG = ("cong del", Simplifier.cong_del)
+  | clause_of false T_SPLIT = ("split del", Simplifier.attrib Splitter.del_split)
+  | clause_of false T_IFF = ("iff del", Clasimp.iff_del)
+  | clause_of false _ = ("del", Classical.rule_del)
+
+fun fact_clause add (name, th) = clause_of add (infer_type_of_rule name th)
+
 (* Render the cached Isar method string from MePo's selection.
    to_insert / to_add are (name_string, thm) pairs. The name strings produced
    by `facts_as_mepo_lazy_facts`'s `get_name ()` are already valid Isar
    fact references in all three shapes it can produce:
-     - "name"           — singleton bundle
+     - "name"           — singleton bundle, quoted where it needs quotes
      - "name(N)"        — j-th member of an N-member bundle (valid Isar selector)
      - "\<open>...\<close>" — cartouche-by-content for anonymous facts
    and the cartouche content is pre-stripped of YXML markup by
    `hackish_string_of_term` inside `Sledgehammer_Fact.cartouche_thm`. So we
-   can splice the name strings directly into the generated method text. *)
-fun render_fast_mepo_proof to_insert to_add del_pairs =
+   can splice the name strings directly into the generated method text.
+   The looping rules are once-firing simprocs for fastforce, by the method
+   once_simprocs around it. *)
+fun render_fast_mepo_proof to_insert to_add del_pairs looping =
   let
     val ithm = if null to_insert then ""
                else "insert " ^ space_implode " " (map fst to_insert) ^ ", "
-    fun clause label ty pairs =
-          map_filter (fn (name, th) =>
-            if infer_type_of_rule name th = ty then SOME name else NONE) pairs
-       |> (fn [] => ""
-            | L => " " ^ label ^ ": " ^ space_implode " " L)
-    val simps  = clause "simp"  T_SIMP  to_add
-    val unkns  = clause "simp"  T_UNKNOWN to_add
-    val intros = clause "intro" T_INTRO to_add
-    val elims  = clause "elim"  T_ELIM  to_add
-    val dests  = clause "dest"  T_DEST  to_add
-    val congs  = clause "cong"  T_CONG  to_add
-    val splits = clause "split" T_SPLIT to_add
-    val iffs   = clause "iff"   T_IFF   to_add
-    val dsimps  = clause "simp del"  T_SIMP  del_pairs
-    val dcongs  = clause "cong del"  T_CONG  del_pairs
-    val dsplits = clause "split del" T_SPLIT del_pairs
-    val diffs   = clause "iff del"   T_IFF   del_pairs
-    val del_gen = map_filter (fn (name, th) =>
-        let val ty = infer_type_of_rule name th
-        in if ty = T_INTRO orelse ty = T_ELIM orelse ty = T_DEST orelse ty = T_UNKNOWN
-           then SOME name else NONE end) del_pairs
-      |> (fn [] => "" | L => " del: " ^ space_implode " " L)
+    fun once m = if null looping then m
+                 else "Auto_Sledgehammer.once_simprocs " ^ space_implode " " (map fst looping) ^
+                      " in " ^ cartouche m
+    fun clauses add pairs =
+      AList.group (op =) (map (fn pair => (#1 (fact_clause add pair), #1 pair)) pairs)
+      |> map (fn (label, names) => " " ^ label ^ ": " ^ space_implode " " names)
+      |> implode
   in
-    String.concat ["(", ithm, "fastforce del: disjCI insertCI intro: disjCI insertCI",
-                   simps, unkns, intros, elims, dests,
-                   congs, splits, iffs, dsimps, dcongs, dsplits, diffs, del_gen, ")"]
+    "(" ^ ithm ^ once ("fastforce del: disjCI insertCI intro: disjCI insertCI" ^
+      clauses true to_add ^ clauses false del_pairs) ^ ")"
   end
 
 in
 
-(* Run MePo + fastforce on the i-th subgoal. On success returns the proved
-   sequent, the rendered Isar replay string, and the fastforce-only times as
-   Phi_Proof_Store.timing measures them (NOT including MePo selection time, since
-   the cache replay only re-runs fastforce, not MePo). On failure raises Auto_Fail.
+(* Evaluate a method text of fast_mepo on the i-th subgoal of st, the others kept:
+   its times and the state.  The text acts on subgoal 1 of whatever sequent it
+   sees, so for i > 1 it gets subgoal i alone (Goal.restrict / unrestrict). *)
+fun eval_mepo_proof kws limits i prf (ctxt, st) =
+  if i = 1 then eval_prf_str kws 1 limits prf (ctxt, st)
+  else
+    let val (times, (ctxt', st')) = eval_prf_str kws 1 limits prf (ctxt, Goal.restrict i 1 st)
+    in (times, (ctxt', Goal.unrestrict i st')) end
+
+(* Run MePo + fastforce on the i-th subgoal. The run is the rendered text itself,
+   evaluated as a replay evaluates it, so a replay does what the run did. On success
+   returns the proved sequent, the text, and the times of evaluating it, as a replay
+   measures them (NOT including MePo selection, which a replay does not re-run). On
+   failure raises Auto_Fail.
    lazy_facts: pool for MePo selection; may be empty, and MePo still runs (fact triggers may add facts).
    extra_pairs: user-provided (name, thm) pairs always included.
-   del_pairs: user-provided del facts applied to base context. *)
+   del_pairs: user-provided del facts; MePo's suggestions among them are dropped. *)
 fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt i st =
   let
-    (* A MePo suggestion that cannot be turned into a rule is SKIPPED, not fatal:
-       Thm.apply_attribute raises THM (e.g. Simpdata.mk_eq's RS Eq_TrueI on an
-       OFCLASS conclusion) as readily as TERM, and one unusable fact must not
-       take the whole fastforce branch down. *)
-    val ctxt = fold (fn (name, th) => fn c =>
-      (with_rule false name th (Context.Proof c) |> Context.proof_of)
-      handle TERM _ => c | THM _ => c) del_pairs ctxt
-
     val mepo_pairs =
       let
         val goal_term = Logic.get_goal (Thm.prop_of st) i
@@ -1363,13 +1375,13 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
                        else selected
       in map (fn ((name, _), th) => (name, th)) selected end
 
+    fun among pairs th = exists (fn (_, th') => Thm.eq_thm_prop (th, th')) pairs
     val all_pairs =
-      let val extra_thms = map snd extra_pairs
-          fun is_extra th = exists (fn e => Thm.eq_thm_prop (th, e)) extra_thms
-      in filter (fn (_, th) => not (is_extra th)) mepo_pairs @ extra_pairs end
+      filter_out (fn (_, th) => among extra_pairs th orelse among del_pairs th) mepo_pairs @
+      extra_pairs
 
-    val (safe_pairs, ctxt) =
-      Looping_Simp.pass_looping_simps
+    val {safe = safe_pairs, looping = looping_pairs} =
+      Looping_Simp.split_looping_simps
         {only_check_local = false, ignore_cond = false, local_ignore_cond = false,
          schematize_local_frees = false}
         ctxt all_pairs
@@ -1381,48 +1393,24 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
         else (ins, (name, th) :: add)
       ) safe_pairs ([], [])
 
-    val ctxt' = Context.Proof ctxt
-      |> (fn gc => Thm.apply_attribute Classical.rule_del @{thm disjCI} gc |> snd)
-      |> (fn gc => Thm.apply_attribute Classical.rule_del @{thm insertCI} gc |> snd)
-      |> (fn gc => Thm.apply_attribute (Classical.unsafe_intro NONE) @{thm disjCI} gc |> snd)
-      |> (fn gc => Thm.apply_attribute (Classical.unsafe_intro NONE) @{thm insertCI} gc |> snd)
-      |> Context.proof_of
+    (* A fact whose clause cannot apply its attribute is left out of the text, not
+       fatal: an attribute raises THM (e.g. Simpdata.mk_eq's RS Eq_TrueI on an
+       OFCLASS conclusion), TERM, SIMPLIFIER (a cong rule whose head is a variable)
+       or ERROR (an ill-formed intro rule), and one unusable fact must not take the
+       whole fastforce branch down. *)
+    val quiet = Context.Proof (Context_Position.set_visible false ctxt)
+    fun usable add =
+      filter (fn pair => can (Thm.apply_attribute (#2 (fact_clause add pair)) (#2 pair)) quiet)
 
-    val ctxt' = fold (fn (name, th) => fn c =>
-      (with_rule true name th (Context.Proof c) |> Context.proof_of)
-      handle TERM _ => c | THM _ => c
-    ) to_add ctxt'
+    val prf = render_fast_mepo_proof to_insert (usable true to_add) (usable false del_pairs)
+                looping_pairs
+    val kws = Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt))
+    val ((time, _), (_, st')) =
+      eval_mepo_proof kws {thread_cpu = Time.zeroTime, wall = SOME timeout} i prf (ctxt, st)
+  in (st', prf, time) end
 
-    val insert_thms = map snd to_insert
-
-    fun fastforce_branch () =
-      (Method.insert_tac ctxt insert_thms i THEN Clasimp.fast_force_tac ctxt' i) st
-
-  in
-    case Phi_Proof_Store.timing (fn () =>
-            Timeout.apply timeout (fn () => Seq.pull (fastforce_branch ())) ()
-              handle Timeout.TIMEOUT _ => NONE
-                   | TERM _ => NONE) () of
-      (_, NONE) => raise Auto_Fail Application_Fails
-    | (time, SOME (st', _)) =>
-        (st', render_fast_mepo_proof to_insert to_add del_pairs, time)
-  end
-
-(* Replay a cached Isar method on the i-th subgoal of `st`. For i = 1 we just
-   call eval_prf_str directly; for i > 1 we wrap with Goal.restrict / unrestrict
-   so the cached "(insert ..., fastforce ...)" string (which acts on subgoal 1
-   of whatever sequent it sees) lands on the right subgoal. *)
-fun replay_mepo_proof kws limits i prf (ctxt, st) =
-  if i = 1 then
-    let val (_, cs) = eval_prf_str kws 1 limits prf (ctxt, st) in cs end
-  else
-    let
-      val st_focused = Goal.restrict i 1 st
-      val (_, (ctxt', st_focused')) =
-            eval_prf_str kws 1 limits prf (ctxt, st_focused)
-    in
-      (ctxt', Goal.unrestrict i st_focused')
-    end
+(* Replay a cached Isar method on the i-th subgoal of `st`. *)
+fun replay_mepo_proof kws limits i prf cs = #2 (eval_mepo_proof kws limits i prf cs)
 
 fun fast_mepo_tac timeout ctxt i st =
   if Thm.nprems_of st < i then Seq.empty
@@ -1609,11 +1597,12 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
             | nth_iv' i [Facts.From j] = SOME [Facts.Single (j+i)]
             | nth_iv' i (Facts.Single j :: L) = nth_iv' i (Facts.FromTo (j,j) :: L)
             | nth_iv' _ _ = NONE
+          (*the selection that names the i-th of the N theorems of a fact reference: none
+            only for the one theorem of a reference without a selection*)
           fun nth_iv N i iv =
-            if i + 1 = N then NONE
-            else case iv
-              of NONE => SOME [Facts.Single (i+1)]
-               | SOME ivs => ivs |> sort iv_ord |> nth_iv' i
+            case iv
+              of NONE => if N = 1 then NONE else SOME [Facts.Single (i+1)]
+               | SOME ivs => nth_iv' i ivs  (*Facts.select keeps the order written*)
         in
           maps (fn (ths, (Facts.Named ((name, pos), iv), atts)) =>
               let val N = length ths
