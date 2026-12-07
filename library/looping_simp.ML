@@ -28,20 +28,27 @@ in
   fun var_perm (t, u) = vperm (t, u) andalso Vars.eq_set (apply2 vars_set (t, u))
 end
 
+(* whether a simp rule has conditions, and its two sides, the variables of its
+   binders (\<And>, \<forall>) made schematic as mksimps makes them *)
 fun dest_simp_eq prop =
   let
-    fun go bvs prems (\<^Const>\<open>Pure.imp\<close> $ P $ Q) = go bvs (P :: prems) Q
-      | go bvs prems (\<^Const>\<open>Pure.all _\<close> $ Abs (name, T, body)) =
-          go ((name, T) :: bvs) prems body
-      | go bvs prems (\<^Const>\<open>Trueprop\<close> $ X) = go_obj bvs prems X
-      | go bvs prems (\<^Const>\<open>Pure.eq _\<close> $ lhs $ rhs) = SOME (bvs, rev prems, lhs, rhs)
+    fun go bvs _ (\<^Const>\<open>Pure.imp\<close> $ _ $ Q) = go bvs true Q
+      | go bvs cond (\<^Const>\<open>Pure.all _\<close> $ Abs (name, T, body)) =
+          go ((name, T) :: bvs) cond body
+      | go bvs cond (\<^Const>\<open>Trueprop\<close> $ X) = go_obj bvs cond X
+      | go bvs cond (\<^Const>\<open>Pure.eq _\<close> $ lhs $ rhs) = SOME (bvs, cond, lhs, rhs)
       | go _ _ _ = NONE
-    and go_obj bvs prems (\<^Const>\<open>HOL.implies\<close> $ P $ Q) = go_obj bvs (P :: prems) Q
-      | go_obj bvs prems (\<^Const>\<open>HOL.All _\<close> $ Abs (name, T, body)) =
-          go_obj ((name, T) :: bvs) prems body
-      | go_obj bvs prems (\<^Const>\<open>HOL.eq _\<close> $ lhs $ rhs) = SOME (bvs, rev prems, lhs, rhs)
+    and go_obj bvs _ (\<^Const>\<open>HOL.implies\<close> $ _ $ Q) = go_obj bvs true Q
+      | go_obj bvs cond (\<^Const>\<open>HOL.All _\<close> $ Abs (name, T, body)) =
+          go_obj ((name, T) :: bvs) cond body
+      | go_obj bvs cond (\<^Const>\<open>HOL.eq _\<close> $ lhs $ rhs) = SOME (bvs, cond, lhs, rhs)
       | go_obj _ _ _ = NONE
-  in go [] [] prop end
+    fun close (bvs, cond, lhs, rhs) =
+      let
+        val idx = maxidx_of_term prop + 1
+        val vars = map_index (fn (i, (n, T)) => Var ((n, idx + i), T)) bvs
+      in (cond, Term.subst_bounds (vars, lhs), Term.subst_bounds (vars, rhs)) end
+  in Option.map close (go [] false prop) end
 
 fun has_local_free_vars ctxt t =
   not (null (Variable.add_newly_fixed ctxt (Phi_Help.outer_context ctxt) t []))
@@ -60,18 +67,15 @@ fun schematize_local_frees ctxt pat0 =
 fun simp_rule_may_loop (cfg: config) ctxt prop =
   case dest_simp_eq prop of
     NONE => false
-  | SOME (bvs, prems, lhs, rhs) =>
+  | SOME (cond, lhs, rhs) =>
       let val thy = Proof_Context.theory_of ctxt
           val has_local = has_local_free_vars ctxt lhs orelse has_local_free_vars ctxt rhs
-          val idx = maxidx_of_term lhs + 1
-          val closed_lhs = Term.subst_bounds
-                (map_index (fn (i, (n, T)) => Var ((n, idx + i), T)) bvs, lhs)
           val pat = if #schematize_local_frees cfg
-                    then schematize_local_frees ctxt closed_lhs
-                    else closed_lhs
-      in PLPR_Pattern.matches_subterm_of thy bvs pat rhs
+                    then schematize_local_frees ctxt lhs
+                    else lhs
+      in PLPR_Pattern.matches_subterm_of thy [] pat rhs
          andalso not (var_perm (lhs, rhs))
-         andalso (null prems orelse #ignore_cond cfg
+         andalso (not cond orelse #ignore_cond cfg
                   orelse (not (#local_ignore_cond cfg) orelse has_local))
          andalso (not (#only_check_local cfg) orelse has_local)
       end
@@ -105,10 +109,11 @@ fun prove_conditions ctxt rule ct =
    conditions are proved, and a failed proof of conditions gives back what it
    used.  Inside one outermost proof of conditions each conditional rule is
    tried at most once (tried), at the first of its redexes met there, or the
-   attempts grow with the factorial of the number of rules *)
+   attempts grow with the factorial of the number of rules.  One simproc per
+   rule: a fact given twice (under two names) would rewrite twice *)
 fun thms_to_once_simprocs ctxt (thms: thm list) : simproc list =
   let
-    val meta_rules = maps (Raw_Simplifier.mksimps ctxt) thms
+    val meta_rules = distinct Thm.eq_thm_prop (maps (Raw_Simplifier.mksimps ctxt) thms)
     val used = Unsynchronized.ref ([] : int list)
     val tried = Unsynchronized.ref ([] : int list)
     fun mk_once (i, rule) =

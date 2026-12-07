@@ -176,4 +176,25 @@ in () end
 
 end
 
+text \<open>A permutative rule written with \<open>\<forall>\<close> or \<open>\<And>\<close>, as a local fact is, is not flagged:
+  the simplifier orders its instances.  A looping rule written with \<open>\<forall>\<close> still is.\<close>
+
+ML \<open>
+let
+  val ctxt = \<^context>
+  val cfg : Looping_Simp.config =
+    {only_check_local = false, ignore_cond = false, local_ignore_cond = false,
+     schematize_local_frees = false}
+  fun expect s expected =
+    let val r = Looping_Simp.simp_rule_may_loop cfg ctxt (Syntax.read_prop ctxt s)
+        val _ = writeln (s ^ ": loops=" ^ Bool.toString r ^ " (expected=" ^
+                         Bool.toString expected ^ ")" ^ (if r = expected then " OK" else " FAIL"))
+    in if r = expected then () else error ("Test failed: " ^ s) end
+  val _ = expect "\<forall>x y. (h :: nat \<Rightarrow> nat \<Rightarrow> nat) x y = h y x" false
+  val _ = expect "\<forall>x>0. \<forall>y>0. (h :: nat \<Rightarrow> nat \<Rightarrow> nat) x y = h y x" false
+  val _ = expect "\<And>x y. (h :: nat \<Rightarrow> nat \<Rightarrow> nat) x y = h y x" false
+  val _ = expect "\<forall>x. (f :: nat \<Rightarrow> nat) x = g (f x)" true
+in () end
+\<close>
+
 end

@@ -140,6 +140,15 @@ axiomatization af ag :: "nat \<Rightarrow> nat" and aP aQ :: "nat \<Rightarrow> 
 lemma "aQ (af aa)"
   by (Auto_Sledgehammer.once_simprocs a_loop in \<open>simp add: a_all a_fin\<close>)
 
+text \<open>A rule given twice, as a fact selected under two names, still rewrites once.\<close>
+
+ML_val \<open>
+  val ctxt = \<^context> |> put_simpset HOL_basic_ss |> Simplifier.add_simp @{thm a_all}
+    |> Looping_Simp.add_once_simprocs @{thms a_loop a_loop};
+  val _ = \<^assert> (Thm.term_of (Thm.rhs_of (Simplifier.rewrite ctxt \<^cterm>\<open>af aa\<close>))
+    aconv \<^term>\<open>af (ag aa)\<close>);
+\<close>
+
 text \<open>The proof of the condition at \<open>cf ?y\<close> instantiates \<open>?y\<close>, so the instance does not
   rewrite \<open>cf ?y\<close>; the rule is left for \<open>cf cb\<close>.\<close>
 
