@@ -79,6 +79,11 @@ type options = {improved      : bool,
 val auto     : options -> Proof.context -> thm -> (Phi_Proof_Store.times * string) future * thm
 val all_auto : options -> Proof.context -> thm -> (Phi_Proof_Store.times * string) future * thm
 
+(* f with a table of the concept cache of its own (Concept.with_concept_cache), where this
+   Isabelle has the concept patch; else f.  auto, all_auto and fast_mepo_tac each run under one,
+   their branches, the check of what is found and the replay of a stored proof included. *)
+val with_concept_cache : (Proof.context -> 'a -> 'b) -> Proof.context -> 'a -> 'b
+
 (* "Fail to prove the goal" followed by the pretty-printed leading subgoal.  A
    Sync caller that has to turn Auto_Fail into an ERROR needs this: Auto_Fail
    registers no pretty printer, so Runtime.exn_message renders it as the useless
@@ -184,6 +189,11 @@ end
 structure Phi_Sledgehammer_Solver : PHI_SLEDGEHAMMER_SOLVER = struct
 
 (*** Preliminaries ***)
+
+(*Documented in the signature.*)
+fun with_concept_cache f ctxt x =
+  #1 (Auto_Sledgehammer_Concept_Hooks.with_concept_cache
+        (fn ctxt' => fn x' => (f ctxt' x', ctxt')) ctxt x)
 
 (** Options **)
 
@@ -1356,8 +1366,10 @@ fun eval_mepo_proof kws limits i prf (ctxt, st) =
 (* Run MePo + fastforce on the i-th subgoal. The run is the rendered text itself,
    evaluated as a replay evaluates it, so a replay does what the run did. On success
    returns the proved sequent, the text, and the times of evaluating it, as a replay
-   measures them (NOT including MePo selection, which a replay does not re-run). On
-   failure raises Auto_Fail.
+   measures them (NOT including MePo selection, which a replay does not re-run). The
+   times are measured with the table of the concept cache of the call where there is
+   one, which may already hold what the other branches found. On failure raises
+   Auto_Fail.
    lazy_facts: pool for MePo selection; may be empty, and MePo still runs (fact triggers may add facts).
    extra_pairs: user-provided (name, thm) pairs always included.
    del_pairs: user-provided del facts; MePo's suggestions among them are dropped. *)
@@ -1412,7 +1424,7 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
 (* Replay a cached Isar method on the i-th subgoal of `st`. *)
 fun replay_mepo_proof kws limits i prf cs = #2 (eval_mepo_proof kws limits i prf cs)
 
-fun fast_mepo_tac timeout ctxt i st =
+fun fast_mepo_tac_in timeout ctxt i st =
   if Thm.nprems_of st < i then Seq.empty
   else
     let val max_facts = Config.get ctxt fast_mepo_max_facts
@@ -1442,6 +1454,9 @@ fun fast_mepo_tac timeout ctxt i st =
               | Timeout.TIMEOUT _ => Seq.empty)
       end
     end
+
+fun fast_mepo_tac timeout ctxt i =
+  with_concept_cache (fn ctxt' => fast_mepo_tac_in timeout ctxt' i) ctxt
 
 end
 
@@ -1886,7 +1901,7 @@ fun record_store {do_write, id, hash} ctxt (time, prf) =
 
 in
 
-fun auto (opts : options) ctxt0 sequent =
+fun auto_in (opts : options) ctxt0 sequent =
   (* Zero subgoals returns before anything else happens: no key (goal_at 1 would
      raise), no lookup, no record, no fork.  "-" means "nothing to do, nothing to
      replay". *)
@@ -1929,7 +1944,7 @@ fun auto (opts : options) ctxt0 sequent =
     | NONE => search ()
   end
 
-fun all_auto (opts : options) ctxt0 sequent =
+fun all_auto_in (opts : options) ctxt0 sequent =
   if Thm.no_prems sequent then (Future.value (Phi_Proof_Store.zero_times, "-"), sequent)
   else
   let
@@ -1974,6 +1989,11 @@ fun all_auto (opts : options) ctxt0 sequent =
   end
 
 end
+
+(*The work of a call goes on in its future, on the context given here, which carries the table
+  until the future is done.*)
+fun auto opts = with_concept_cache (auto_in opts)
+fun all_auto opts = with_concept_cache (all_auto_in opts)
 
 fun insert_tac _ [] _ = all_tac
   | insert_tac ctxt facts i =

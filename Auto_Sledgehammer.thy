@@ -42,6 +42,26 @@ qed
 
 ML_file \<open>library/ground_eval.ML\<close>
 
+text \<open>The table of the concept cache (\<^ML_text>\<open>Concept.with_concept_cache\<close>) where this Isabelle
+  has the concept patch; else nothing.  The second block declares the structure again by a trial
+  compile, which fails, leaving the first, where the patch is absent.\<close>
+
+ML \<open>
+structure Auto_Sledgehammer_Concept_Hooks =
+struct
+  fun with_concept_cache f = f;
+end;
+\<close>
+
+ML \<open>
+val _ =
+  ML_Context.eval_source ML_Compiler.flags
+    (Input.string
+      "structure Auto_Sledgehammer_Concept_Hooks = \
+      \struct val with_concept_cache = Concept.with_concept_cache end")
+  handle ERROR _ => ();
+\<close>
+
 ML_file \<open>library/sledgehammer_solver.ML\<close>
 
 
