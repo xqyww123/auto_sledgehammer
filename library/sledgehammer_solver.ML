@@ -195,6 +195,10 @@ fun with_concept_cache f ctxt x =
   #1 (Auto_Sledgehammer_Concept_Hooks.with_concept_cache
         (fn ctxt' => fn x' => (f ctxt' x', ctxt')) ctxt x)
 
+(*Sledgehammer's proof text names facts by their propositions and is replayed in other
+  contexts: printed without the context's term bindings folded (Show_Term_Bindings)*)
+val no_term_bindings = Config.put Show_Term_Bindings.show_term_bindings false
+
 (** Options **)
 
 (*Documented in the signature.*)
@@ -1456,7 +1460,7 @@ fun fast_mepo_tac_in timeout ctxt i st =
     end
 
 fun fast_mepo_tac timeout ctxt i =
-  with_concept_cache (fn ctxt' => fast_mepo_tac_in timeout ctxt' i) ctxt
+  with_concept_cache (fn ctxt' => fast_mepo_tac_in timeout ctxt' i) (no_term_bindings ctxt)
 
 end
 
@@ -1992,8 +1996,8 @@ end
 
 (*The work of a call goes on in its future, on the context given here, which carries the table
   until the future is done.*)
-fun auto opts = with_concept_cache (auto_in opts)
-fun all_auto opts = with_concept_cache (all_auto_in opts)
+fun auto opts ctxt = with_concept_cache (auto_in opts) (no_term_bindings ctxt)
+fun all_auto opts ctxt = with_concept_cache (all_auto_in opts) (no_term_bindings ctxt)
 
 fun insert_tac _ [] _ = all_tac
   | insert_tac ctxt facts i =
