@@ -1,0 +1,99 @@
+theory Test_Concept_Preprocessing
+  imports Auto_Sledgehammer.Auto_Sledgehammer Concept.Concept
+begin
+
+concept 'a marked = point :: 'a + points :: "'a set" + assumes marked_point: "point \<in> points"
+
+axiomatization ready :: bool and valid :: bool and missing :: bool
+  and base :: "nat marked" and pair :: "nat marked" and unknown :: "nat marked"
+  and blocked :: "nat marked"
+where base_intro: "marked base"
+  and pair_intro: "ready \<Longrightarrow> valid \<Longrightarrow> marked pair"
+  and blocked_intro: "missing \<Longrightarrow> marked blocked"
+  and ready_fact: "ready" and valid_fact: "valid"
+
+declare base_intro[concept_intro] pair_intro[concept_intro] blocked_intro[concept_intro]
+
+text \<open>Keep the explicit concept step observable: otherwise simp can solve the
+  original goal after inserting the two facts supplied to the backends.\<close>
+
+declare [[concept_fact_solver_in_simp = false]]
+
+ML \<open>
+local
+  structure Solver = Phi_Sledgehammer_Solver
+  val ctxt = Named_Target.theory_init \<^theory>
+    |> Config.put Solver.sledgehammer_params "provers = auto, learn = false"
+  val kws = Keyword.no_major_keywords (Thy_Header.get_keywords' ctxt)
+  val one = \<^prop>\<open>marked base\<close>
+  val two = \<^prop>\<open>marked pair\<close>
+  val other = \<^prop>\<open>marked unknown\<close>
+  val step = "(concept_fact (no_inst))[1]"
+  fun check what ok = if ok then () else error ("Failed check: " ^ what)
+  fun state prop = Proof.theorem NONE (K I) [[(prop, [])]] ctxt
+  fun apply_text text = snd o Solver.eval_prf_str_stat kws 10 NONE text
+  fun goals s = Thm.prems_of (#goal (Proof.raw_goal s))
+  fun goal prop = Goal.init (Thm.cterm_of ctxt prop)
+  fun named name = (Facts.named name, [])
+  val overrides = {add = map named ["ready_fact", "valid_fact"],
+    del = [named "pair_intro"], only = false}
+  val id = "conditional_concept"
+  fun run key read st =
+    let
+      val (future, result) = Solver.auto
+        {improved = not read, async_mode = Solver.Sync, fact_override = overrides,
+         proof_id = SOME key, timeout = SOME (Time.fromSeconds 5),
+         read_store = SOME read, write_store = SOME (not read)} ctxt st
+    in (snd (Future.join future), result) end
+  fun replay proof =
+    let val (_, (_, st)) = Solver.eval_prf_str kws 1
+          {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 15)} proof (ctxt, goal two)
+    in check proof (Thm.no_prems st) end
+in
+  val _ = check "registered predicate" (Auto_Sledgehammer_Concept_Hooks.is_concept_goal ctxt two)
+  val _ = check "ordinary goal"
+    (not (Auto_Sledgehammer_Concept_Hooks.is_concept_goal ctxt \<^prop>\<open>ready\<close>))
+  val _ = check "zero conditions" (null (goals (apply_text step (state one))))
+  val _ = check "no plan" (not (can (apply_text step) (state other)))
+  val siblings = state \<^prop>\<open>marked pair \<and> marked unknown\<close> |> apply_text "rule conjI"
+  val _ = check "two conditions before the untouched sibling"
+    (eq_list (op aconv) (goals (apply_text step siblings), [\<^prop>\<open>ready\<close>, \<^prop>\<open>valid\<close>, other]))
+  val _ = List.app (fn proof => replay ("(" ^ step ^ ", " ^ proof ^ ")"))
+    ["(rule ready_fact)[1], (rule valid_fact)[1]",
+     "(smt ready_fact valid_fact)[1], (smt ready_fact valid_fact)[1]",
+     "(insert ready_fact, fastforce)[1], (insert valid_fact, fastforce)[1]"]
+  val (text, solved) = run id false (goal two)
+  val _ = check ("recorded reduction: " ^ text)
+    (Thm.no_prems solved andalso String.isSubstring "concept_fact (no_inst)" text)
+  val _ = check "stored proof"
+    (Option.map snd (Phi_Proof_Store.get_cached_proof \<^theory> id) = SOME text)
+  (*With improved search off, a fresh search cannot return the recorded reduction.*)
+  val (again, rest) = run id true (#goal (Proof.raw_goal siblings))
+  val _ = check "store replay leaves the sibling"
+    (again = text andalso eq_list (op aconv) (Thm.prems_of rest, [other]))
+
+  (*Only the split strategy sees the two conjuncts as separate concept goals.*)
+  val split = goal \<^prop>\<open>marked pair \<and> marked base\<close>
+  val (split_text, result) = run "split_concept" false split
+  val _ = check ("post-auto conditions: " ^ split_text)
+    (Thm.no_prems result andalso String.isSubstring "concept_fact (no_inst)" split_text)
+
+  fun failure prop =
+    (Solver.auto {improved = true, async_mode = Solver.Sync,
+       fact_override = Sledgehammer_Fact.no_fact_override, proof_id = NONE,
+       timeout = SOME (Time.fromSeconds 5), read_store = SOME false, write_store = SOME false}
+       ctxt (goal prop); error "Unexpected proof")
+    handle Solver.Auto_Fail reason => reason
+  val _ = check "no plan for the original goal"
+    (case failure other of Solver.Application_Fails => true | _ => false)
+  val _ = check "the reduction really leaves a condition"
+    (eq_list (op aconv) (goals (apply_text step (state \<^prop>\<open>marked blocked\<close>)),
+      [\<^prop>\<open>missing\<close>]))
+  val _ = check "report the split goal, not the failed condition"
+    (case failure \<^prop>\<open>marked blocked \<and> marked base\<close> of
+      Solver.Subgoal_Fail t => t aconv \<^term>\<open>marked blocked\<close>
+    | _ => false)
+end
+\<close>
+
+end

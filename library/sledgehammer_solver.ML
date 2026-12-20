@@ -80,8 +80,8 @@ val auto     : options -> Proof.context -> thm -> (Phi_Proof_Store.times * strin
 val all_auto : options -> Proof.context -> thm -> (Phi_Proof_Store.times * string) future * thm
 
 (* f with a table of the concept cache of its own (Concept.with_concept_cache), where this
-   Isabelle has the concept patch; else f.  auto, all_auto and fast_mepo_tac each run under one,
-   their branches, the check of what is found and the replay of a stored proof included. *)
+   Isabelle has the concept patch; else f. The search branches share the call's table.
+   Verification starts with an empty table, as a later store replay would. *)
 val with_concept_cache : (Proof.context -> 'a -> 'b) -> Proof.context -> 'a -> 'b
 
 (* "Fail to prove the goal" followed by the pretty-printed leading subgoal.  A
@@ -1512,9 +1512,36 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
               of SOME ret => ret
                | NONE => raise Auto_Fail Application_Fails
 
-      fun hammer override (prf0,stat0) =
+      fun goal_of s = #goal (Proof.raw_goal s)
+      fun concept_goal s =
+        Auto_Sledgehammer_Concept_Hooks.is_concept_goal (Proof.context_of s)
+          (Thm.major_prem_of (goal_of s))
+
+      (*Only the reduction is optional. Once it succeeds the branch must prove
+        the conditions, with no second attempt on the original goal.*)
+      fun reduce_concept s =
+        SOME (eval_prf_str_stat kws 1 NONE (scoped "concept_fact (no_inst)") (silence_state s))
+        handle Auto_Fail Application_Fails => NONE | Auto_Fail Timeout => NONE
+
+      fun reduce_split s = if concept_goal s then reduce_concept s else NONE
+
+      (*Share the reduction, outside the consumers' timeouts. Do not create a
+        shared promise for ordinary goals or for raw_sledgehammer.*)
+      val initial_step =
+        if improved andalso concept_goal stat then Lazy.lazy (fn () => reduce_concept stat)
+        else Lazy.value NONE
+
+      fun prove_parts solve n (ps, state) =
+        funpow n (fn (proofs, s) =>
+          let val (text, next) = solve s in (text :: proofs, next) end) (ps, state)
+
+      fun finish_parts (ps, st) =
+        if Thm.no_prems st then ("(" ^ String.concatWith ",\n" (rev ps) ^ ")", st)
+        else raise Auto_Fail Subgoal_unsolved
+
+      fun hammer preprocess override (prf0,stat0) =
         let
-          val N = Thm.nprems_of (#goal (Proof.raw_goal stat0))
+          val N = Thm.nprems_of (goal_of stat0)
           val Ns = string_of_int N
 
           val _ = if N > 30 then (tracing ("The prompt generates too many subgoals (" ^
@@ -1528,8 +1555,8 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
             funpow' N (fn j => fn (ps,s) =>
                         let val _ = tracing ("Sledgehammering on the " ^ string_of_int (N+1-j) ^
                                              "th goal (total " ^ Ns ^ ")")
-                            fun do_iter () =
-                            case sledgehammer_leading_subgoal timeout_opt override hasty s
+                            fun do_iter current =
+                            case sledgehammer_leading_subgoal timeout_opt override hasty current
                                             of NONE =>
                                   let val subgoal_raw = hd (Thm.prems_of (#goal (Proof.raw_goal s)))
                                       val params = Logic.strip_params subgoal_raw
@@ -1575,15 +1602,21 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
                                | SOME prf => prf
                             (* this TIMEOUT used to escape bare, straight past every
                                caller that only knows the engine's own vocabulary *)
-                            val (p',s') = (case iter_timeout
-                                  of SOME t => Timeout.apply t do_iter ()
-                                   | NONE => do_iter ())
-                                  handle Timeout.TIMEOUT _ => raise Auto_Fail Timeout
-                         in (p'::ps, s') end)
+                            fun solve current =
+                              (case iter_timeout of
+                                SOME t => Timeout.apply t do_iter current
+                              | NONE => do_iter current)
+                              handle Timeout.TIMEOUT _ => raise Auto_Fail Timeout
+                         in
+                           (case preprocess s of
+                             NONE => prove_parts solve 1 (ps, s)
+                           | SOME (text, next) =>
+                               let val siblings = Thm.nprems_of (goal_of s) - 1
+                                   val k = Thm.nprems_of (goal_of next) - siblings
+                               in prove_parts solve k (text :: ps, next) end)
+                         end)
                      ((if prf0 = "" then [] else [prf0]),stat0)
-    
-          val prf = "(" ^ String.concatWith ",\n" (rev prfs) ^ ")"
-        in (prf, #goal (Proof.goal final_state))
+        in finish_parts (prfs, #goal (Proof.goal final_state))
        end
 
       fun hammer' () =
@@ -1598,15 +1631,19 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
             fun clar () = SOME (eval_prf_str_stat kws 4 NONE src2 stat)
                           handle Auto_Fail _ => NONE
             val [r1, r2] = Par_List.map (fn f => f()) [auto, clar]
-         in case r1
-              of SOME r => hammer override r
-               | NONE => (case r2
-                   of SOME r => hammer override r
-                    | NONE => raise Auto_Fail Application_Fails)
+         in case r1 of
+              SOME r => hammer reduce_split override r
+            | NONE => (case r2 of
+                SOME r => hammer reduce_split override r
+              | NONE =>
+                  (*Without a reduction this would duplicate bare_hammer.*)
+                  (case Lazy.force initial_step of
+                    NONE => raise Auto_Fail Application_Fails
+                  | SOME step => hammer (K (SOME step)) raw_override ("", stat)))
         end
 
       fun bare_hammer () =
-          hammer raw_override ("-", stat)
+          hammer (K NONE) raw_override ("-", stat)
 
       fun expand_fact_refs origin =
         let
@@ -1633,40 +1670,54 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
             | _ => []) origin
         end
 
+      (*The initial state has just one goal. A reduction may leave zero or
+        several; only the successful proof of each condition goes on record.*)
+      fun prove_initial plain solve =
+        (case Lazy.force initial_step of
+          NONE => plain ()
+        | SOME (text, s) =>
+            let
+              val st = goal_of s
+              val parts = prove_parts (apfst scoped o solve) (Thm.nprems_of st) ([text], st)
+            in finish_parts parts end)
+
       fun fastforce () =
         let
           val ctxt = Proof.context_of stat
-          val st = #goal (Proof.goal stat)
-
           val user_add = expand_fact_refs origin_add
           val user_del = expand_fact_refs origin_del
 
           val local_lazy = facts_as_mepo_lazy_facts true ctxt
           val all_lazy = Lazy.lazy (fn () => facts_as_mepo_lazy_facts false ctxt)
 
-          fun try_stage timeout max_mf lazy_facts =
-            let val (st', prf_str, _) =
-                  run_mepo_and_render (Time.fromSeconds timeout)
-                    max_mf lazy_facts user_add user_del ctxt 1 st
-            in SOME (prf_str, st') end
-            handle Auto_Fail _ => NONE | Timeout.TIMEOUT _ => NONE
-        in
-          case try_stage 6  0  []
-           of SOME r => r | NONE =>
-          case try_stage 10 12 local_lazy
-           of SOME r => r | NONE =>
-          case try_stage 15 24 (Lazy.force all_lazy)
-           of SOME r => r | NONE =>
-          case try_stage 15 50 (Lazy.force all_lazy)
-           of SOME r => r | NONE =>
-          raise Auto_Fail Application_Fails
-        end
+          fun solve st =
+            let
+              fun stage timeout max_mf lazy_facts =
+                let val (st', prf_str, _) =
+                      run_mepo_and_render (Time.fromSeconds timeout)
+                        max_mf lazy_facts user_add user_del ctxt 1 st
+                in SOME (prf_str, st') end
+                handle Auto_Fail _ => NONE | Timeout.TIMEOUT _ => NONE
+            in
+              (case get_first (fn run => run ())
+                  [fn () => stage 6 0 [], fn () => stage 10 12 local_lazy,
+                   fn () => stage 15 24 (Lazy.force all_lazy),
+                   fn () => stage 15 50 (Lazy.force all_lazy)] of
+                SOME result => result
+              | NONE => raise Auto_Fail Application_Fails)
+            end
+        in prove_initial (fn () => solve (#goal (Proof.goal stat))) solve end
 
       fun smt () =
-        let val src = "(smt " ^ athms ^ ")"
-         in eval_prf_str_stat kws 5 NONE src stat
-         |> apsnd (#goal o Proof.goal)
-        end
+        let
+          val src = "(smt " ^ athms ^ ")"
+          fun plain () = eval_prf_str_stat kws 5 NONE src stat |> apsnd (#goal o Proof.goal)
+          fun solve st =
+            let val (_, (_, st')) = eval_prf_str kws 1
+                  {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 5)}
+                  src (Proof.context_of stat, st)
+            in (src, st') end
+        in prove_initial plain solve end
 
       (* Ground-evaluation backend: if the goal is variable-free, try to close
          it by code evaluation (the same oracle AoA's Compute uses).  The
@@ -1724,8 +1775,10 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
                  val _ = tracing ("[sledgehammer] verifying composed proof: " ^ quote composed)
                  (*a fixed wall-clock guard, not a recorded time: no CPU limit
                    (Thread_CPU.apply ignores a thread_cpu below 1 ms)*)
-              in eval_prf_str kws 1 {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 180)}
-                              composed (ctxt,sequent)
+                 fun verify ctxt' st =
+                   eval_prf_str kws 1 {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 180)}
+                     composed (ctxt', st)
+              in with_concept_cache verify ctxt sequent
              end
     | NONE => (case !failed_subgoal
                  of SOME t => raise Auto_Fail (Subgoal_Fail t)
