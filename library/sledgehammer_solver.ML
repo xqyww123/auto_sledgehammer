@@ -1381,9 +1381,8 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
   let
     val mepo_pairs =
       let
-        val goal_term = Logic.get_goal (Thm.prop_of st) i
-        val hyp_ts = Logic.strip_assums_hyp goal_term
-        val concl_t = Logic.strip_assums_concl goal_term
+        (*As in Sledgehammer: triggers need the types of the subgoal's parameters.*)
+        val (_, hyp_ts, concl_t) = ATP_Util.strip_subgoal st i ctxt
         val selected = Sledgehammer_MePo.mepo_suggested_facts
                          ctxt mepo_dummy_params max_facts NONE hyp_ts concl_t lazy_facts
         val selected = if null selected

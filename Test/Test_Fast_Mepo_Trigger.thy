@@ -14,14 +14,19 @@ consts g :: "nat \<Rightarrow> nat"
 axiomatization where g_eq: "g x = x + 1"
 
 setup \<open>
-  Context.theory_map (Sledgehammer_MePo.add_trigger "test" (fn _ =>
-    [{name = K "g_eq", thm = Lazy.value @{thm g_eq}, prop = Thm.prop_of @{thm g_eq},
+  Context.theory_map (Sledgehammer_MePo.add_trigger "test" (fn {hyp_ts, concl_t, ...} =>
+    if exists Term.is_open (concl_t :: hyp_ts) then []
+    else [{name = K "g_eq", thm = Lazy.value @{thm g_eq}, prop = Thm.prop_of @{thm g_eq},
       stature = (ATP_Problem_Generate.Global, ATP_Problem_Generate.General)}]))
 \<close>
 
 text \<open>\<open>g_eq\<close> is no simp rule, so \<open>fastforce\<close> has it only from the trigger.\<close>
 
 lemma "g 2 = 3"
+  by (tactic \<open>Phi_Sledgehammer_Solver.fast_mepo_tac (Time.fromSeconds 5) \<^context> 1\<close>)
+
+text \<open>The trigger needs the parameter in both the premise and the conclusion.\<close>
+lemma "\<And>x::nat. 0 < x \<Longrightarrow> g x = Suc x"
   by (tactic \<open>Phi_Sledgehammer_Solver.fast_mepo_tac (Time.fromSeconds 5) \<^context> 1\<close>)
 
 end
