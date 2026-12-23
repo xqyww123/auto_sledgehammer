@@ -460,6 +460,15 @@ fun need_standard_tac ctxt st =
 val silence_state =
       Proof.map_contexts (Try0_HOL.silence_methods #> Config.put SMT_Config.verbose false)
 
+(*an SMT solver started under the result stops by itself 10 s after the caller's limit, even
+  if nobody kills it; a smaller smt_timeout already in force is kept; no limit puts none*)
+fun with_solver_limit NONE = I
+  | with_solver_limit (SOME limit) =
+      if Timeout.ignored limit then I
+      else Config.map SMT_Config.timeout (fn t =>
+        let val cap = Time.toReal (limit + Time.fromSeconds 10)
+        in if Timeout.ignored (seconds t) then cap else Real.min (t, cap) end)
+
 datatype fail_reason = Too_Many_Subgoals | Timeout | Application_Fails | Subgoal_unsolved
                      | Unknown of string
                      | Prelude_Timeout | Subgoal_Fail of term
@@ -556,6 +565,9 @@ fun eval_prf_str0 kws n limits prf (ctxt,sequent) = \<^try>\<open>
       let val _ = if Config.get ctxt trace_replay
                   then tracing ("[eval_prf_str] replaying: " ^ quote prf) else ()
           val protected = Goal.protect n sequent
+          (*the solver limit goes into the method's static context only: the context
+            handed back stays the caller's*)
+          val method_ctxt = with_solver_limit (#wall limits) ctxt
           (*evaluate_runtime, not evaluate: the latter's closure check runs every
             named method once on a goal-less dummy state, outside the limits*)
           val seq =
@@ -563,7 +575,7 @@ fun eval_prf_str0 kws n limits prf (ctxt,sequent) = \<^try>\<open>
               Parse.read_embedded ctxt kws (Method.parser 0) (Input.string prf)
                 |> fst
                 |> Method.check_text ctxt
-              ) ctxt [] (ctxt, protected)
+              ) method_ctxt [] (ctxt, protected)
         in case Thread_CPU.apply limits (Phi_Proof_Store.timing (
                     Position.setmp_thread_data Position.none Seq.pull)) seq
              of (time, SOME (Seq.Result (ctxt', sequent'), _)) =>
@@ -599,12 +611,15 @@ fun eval_prf_str kws n (limits as {thread_cpu, wall}) prf cs =
 
 fun eval_prf_str_stat kws timeout F_None prf stat =
     let val ctxt = Proof.context_of stat
+        val limit = Time.fromSeconds timeout
     in \<^try>\<open>
-       (case Timeout.apply (Time.fromSeconds timeout)
+       (case Timeout.apply limit
                 (Position.setmp_thread_data Position.none Seq.pull)
                 (Proof.apply (Parse.read_embedded ctxt kws Method.parse
-                                                  (Input.string ("(" ^ prf ^ ")"))) stat)
-          of (SOME (Seq.Result stat', _)) => (prf, stat')
+                                                  (Input.string ("(" ^ prf ^ ")")))
+                             (Proof.map_context (with_solver_limit (SOME limit)) stat))
+          of (SOME (Seq.Result stat', _)) =>
+               (prf, Proof.map_context (Config.restore SMT_Config.timeout ctxt) stat')
            | _ => case F_None of SOME f => f()
                                | NONE => raise Auto_Fail Application_Fails)
         catch Timeout.TIMEOUT _ => (
@@ -800,7 +815,7 @@ fun sledgehammer_leading_subgoal timeout_opt override hasty stat0 =
                 (Sledgehammer_Commands.default_params (Proof.theory_of stat) sledgehammer_params)
                     Sledgehammer_Prover.Normal
                     (SOME dirty_hack) 1 override
-                    (silence_state stat)
+                    (silence_state stat |> Proof.map_context (with_solver_limit effective_timeout))
             ; ())))]
         |> Future.join_results
    in Future.join_results (Synchronized.value futures)
