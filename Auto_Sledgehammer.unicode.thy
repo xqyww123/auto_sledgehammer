@@ -42,6 +42,18 @@ qed
 
 ML_file ‹library/ground_eval.ML›
 
+ML ‹
+structure Auto_Sledgehammer_Concept_Hooks =
+struct
+  val fresh_cache =
+    @{optional_feature Concept.fresh_cache :: ‹Proof.context -> Proof.context›}
+      (Context.the_global_context ()) |> the_default I;
+  val is_concept_goal =
+    @{optional_feature Concept.is_concept_prop :: ‹Proof.context -> term -> bool›}
+      (Context.the_global_context ()) |> the_default (K (K false));
+end;
+›
+
 ML_file ‹library/sledgehammer_solver.ML›
 
 

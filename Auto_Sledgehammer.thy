@@ -42,25 +42,16 @@ qed
 
 ML_file \<open>library/ground_eval.ML\<close>
 
-text \<open>Concept goal recognition and search cache, where this Isabelle has the concept patch.
-  The trial compile leaves the first structure in place where the patch is absent.\<close>
-
 ML \<open>
 structure Auto_Sledgehammer_Concept_Hooks =
 struct
-  fun with_concept_cache f = f;
-  fun is_concept_goal (_: Proof.context) (_: term) = false;
+  val fresh_cache =
+    @{optional_feature Concept.fresh_cache :: \<open>Proof.context -> Proof.context\<close>}
+      (Context.the_global_context ()) |> the_default I;
+  val is_concept_goal =
+    @{optional_feature Concept.is_concept_prop :: \<open>Proof.context -> term -> bool\<close>}
+      (Context.the_global_context ()) |> the_default (K (K false));
 end;
-\<close>
-
-ML \<open>
-val _ =
-  ML_Context.eval_source ML_Compiler.flags
-    (Input.string
-      "structure Auto_Sledgehammer_Concept_Hooks = \
-      \struct val with_concept_cache = Concept.with_concept_cache; \
-      \       val is_concept_goal = Concept.is_concept_prop end")
-  handle ERROR _ => ();
 \<close>
 
 ML_file \<open>library/sledgehammer_solver.ML\<close>

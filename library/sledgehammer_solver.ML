@@ -190,10 +190,9 @@ structure Phi_Sledgehammer_Solver : PHI_SLEDGEHAMMER_SOLVER = struct
 
 (*** Preliminaries ***)
 
-(*Documented in the signature.*)
+(*Allocate on each call, not when partially applied to the context.*)
 fun with_concept_cache f ctxt x =
-  #1 (Auto_Sledgehammer_Concept_Hooks.with_concept_cache
-        (fn ctxt' => fn x' => (f ctxt' x', ctxt')) ctxt x)
+  f (Auto_Sledgehammer_Concept_Hooks.fresh_cache ctxt) x
 
 (*Sledgehammer's proof text names facts by their propositions and is replayed in other
   contexts: printed without the context's term bindings folded (Show_Term_Bindings)*)

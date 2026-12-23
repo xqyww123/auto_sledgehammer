@@ -21,8 +21,35 @@ declare [[concept_fact_solver_in_simp = false]]
 
 ML \<open>
 local
+  val ctxt = \<^context>;
+  val made = Unsynchronized.ref 0;
+  fun search c = ignore (Concept_Search.search_with_counts
+    {max_distance = NONE, closing = Concept_Search.lookup_only} c \<^prop>\<open>marked base\<close>);
+  val outer =
+    Concept_Search.count_made_for_tests made ctxt |> Concept.put_slot Concept.New_Table;
+  val run = Phi_Sledgehammer_Solver.with_concept_cache;
+  val _ = search outer;
+  val _ = \<^assert> (!made = 1);
+  val twice = run (fn c => fn () => (search c; search c; !made)) outer;
+  val _ = \<^assert> (!made = 1 andalso twice () = 2 andalso twice () = 3);
+  exception Expected;
+  val _ = (run (fn c => fn () => (search c; raise Expected)) outer (); error "exception lost")
+    handle Expected => ();
+  val _ = \<^assert> (!made = 4);
+  val _ = run (fn c => fn () =>
+    (search c; run (fn inner => fn () => search inner) c (); search c)) outer ();
+  val _ = search outer;
+in
+  val _ = \<^assert> (!made = 6);
+end
+\<close>
+
+ML \<open>
+local
   structure Solver = Phi_Sledgehammer_Solver
   val ctxt = Named_Target.theory_init \<^theory>
+    (*MePo must not reintroduce the excluded pair_intro as a generated fact.*)
+    |> Context.proof_map (Sledgehammer_MePo.add_trigger "concept_fact" (K []))
     |> Config.put Solver.sledgehammer_params "provers = auto, learn = false"
   val kws = Keyword.no_major_keywords (Thy_Header.get_keywords' ctxt)
   val one = \<^prop>\<open>marked base\<close>
