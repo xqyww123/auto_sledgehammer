@@ -25,9 +25,10 @@
    ms; a legacy frame's single ms fills both.  Decoding is what migrates: a
    tag-1 frame and a tag-3 frame with a nil hash decode to the same record.
 
-   Reading scans for the magic, validates the crc and that len fits, and yields
-   the records in file order; folding them into tables is the store's business
-   (its `replay`).
+   Reading goes frame by frame from a stream: it scans for the magic,
+   validates the crc and that len fits, and folds a step over the records in
+   file order; the store's step is its `replay`.  A file's size is not
+   bounded; one frame's is, by String.maxSize.
    A torn/half-written trailing frame, or a magic byte-sequence that happens
    to occur inside a payload, fails the crc check and the scanner resynchronises
    at the next magic occurrence -- so a crash never corrupts earlier records and
@@ -125,36 +126,55 @@ fun encode_tombstone id = frame (encode_record (TOMB id))
 
 fun is_new_format raw = size raw >= 4 andalso String.substring (raw, 0, 4) = MAGIC
 
-(* first index >= i at which the 4-byte magic occurs; NONE if none *)
-fun find_magic (s, i) =
-  let val n = size s
-      fun go j =
-        if j + 4 > n then NONE
-        else if String.sub (s, j) = magic0 andalso String.substring (s, j, 4) = MAGIC
-        then SOME j else go (j + 1)
-   in go i end
+(* Scanning reads ahead on the functional stream, where an earlier position
+   stays readable: resynchronising is reading on from one byte after it. *)
+local
+  structure Stream = BinIO.StreamIO
+  fun take n s = apfst Byte.bytesToString (Stream.inputN (s, n))
 
-(* scan a whole buffer into the list of records, in file order *)
-fun scan s =
-  let val n = size s
-      fun loop i acc =
-        case find_magic (s, i) of
-          NONE => rev acc
-        | SOME m =>
-            if m + 12 > n then rev acc                          (* truncated header at EOF *)
-            else
-              let val len = Word32.toInt (rd_be32 (s, m + 4))
-                  val crc = rd_be32 (s, m + 8)
-               in if m + 12 + len > n then loop (m + 1) acc      (* len overruns: false/torn *)
-                  (* crc scope is (len_bytes ++ payload); the crc field at m+8 sits
-                     between them on disk, so reconstruct it skipping bytes m+8..m+11 *)
-                  else if crc32 (String.substring (s, m + 4, 4) ^ String.substring (s, m + 12, len)) <> crc
-                  then loop (m + 1) acc                          (* crc mismatch: false/torn *)
-                  else (case Exn.capture decode_record (String.substring (s, m + 12, len)) of
-                          Exn.Res r => loop (m + 12 + len) (r :: acc)
-                        | Exn.Exn _ => loop (m + 12 + len) acc)  (* framed but undecodable: skip *)
-              end
-   in loop 0 [] end
+  (* the stream at the first magic from s on; NONE if none *)
+  fun find_magic s =
+    case Stream.input1 s of
+      NONE => NONE
+    | SOME (b, s') =>
+        if Byte.byteToChar b = magic0 andalso #1 (take 4 s) = MAGIC then SOME s
+        else find_magic s'
+in
+
+(* fold over the records of a stream, in file order; a stream that does not
+   begin with the magic has none *)
+fun scan f stream a =
+  let
+    fun loop s a =
+     (BinIO.setInstream (stream, s);                              (* the chunks before s are let go *)
+      case find_magic s of
+        NONE => a
+      | SOME m =>
+          let val (hdr, body) = take 12 m
+              fun resync () = loop (#2 (take 1 m)) a
+           in if size hdr < 12 then a                              (* truncated header at EOF *)
+              else
+                let val len_bytes = String.substring (hdr, 4, 4)
+                    val len = Word32.toInt (rd_be32 (hdr, 4))
+                    val crc = rd_be32 (hdr, 8)
+                 in if len > String.maxSize - 4 then resync ()     (* no string holds it: false/foreign *)
+                    else
+                      let val (payload, rest) = take len body
+                       in if size payload < len then resync ()     (* len overruns: false/torn *)
+                          else if crc32 (len_bytes ^ payload) <> crc
+                          then resync ()                           (* crc mismatch: false/torn *)
+                          else (case try decode_record payload of
+                                  SOME r => loop rest (f r a)
+                                | NONE => loop rest a)             (* framed but undecodable: skip *)
+                      end
+                end
+          end)
+    val s0 = BinIO.getInstream stream
+   in if is_new_format (#1 (take 4 s0)) then loop s0 a else a end
+
+end
+
+fun scan_file f path a = File_Stream.open_input (fn stream => scan f stream a) path
 
 end
 
@@ -328,14 +348,12 @@ fun store_forget_hash h ({proofs, by_hash, async_tasks}:store)
 fun store_add_async task ({proofs, by_hash, async_tasks}:store)
       = {proofs = proofs, by_hash = by_hash, async_tasks = task :: async_tasks} : store
 
-(*Fold a file's records, in file order, into a store: last write wins, TOMB
-  deletes the id.  Total by construction -- a raise here would let compact_store
-  rewrite the file from a half-built table.*)
-fun replay records =
-  fold (fn PUT {id, hash, cpu_ms, wall_ms, proof} =>
-             store_update_proof (id, {hash = hash, time = times_of_ms (cpu_ms, wall_ms), proof = proof})
-         | TOMB id => store_invalidate_proof id)
-       records empty_store
+(*The step of folding a file's records, in file order, into a store: last
+  write wins, TOMB deletes the id.  Total by construction -- a raise here would
+  make every load read as empty and every compaction fail.*)
+fun replay (PUT {id, hash, cpu_ms, wall_ms, proof}) =
+      store_update_proof (id, {hash = hash, time = times_of_ms (cpu_ms, wall_ms), proof = proof})
+  | replay (TOMB id) = store_invalidate_proof id
 
 (*The one conversion from a live record back to a frame.*)
 fun put_frame id ({hash, time, proof} : proof_record) =
@@ -373,39 +391,34 @@ fun probe_writable thy =
       (not (File.exists data) orelse accessible data [OS.FileSys.A_WRITE])
   end
 
-(* Read the store from a new-format file. Any non-new-format or corrupt file
-   is treated as empty -- there is NO backward compatibility with the pre-frame
-   format; old caches are discarded. Best-effort: a scan failure degrades to
-   empty, and so does an unreadable file -- a cache primed by another user
-   under a tight umask would otherwise raise EACCES from Bytes.read straight
+(* Read the store from a new-format file. A file that does not begin with the
+   magic is treated as empty -- there is NO backward compatibility with the
+   pre-frame format; old caches are discarded. Best-effort: `read_file_state`
+   answers empty for an unreadable file -- a cache primed by another user
+   under a tight umask would otherwise raise EACCES from the read straight
    into the user's proof (the read happens before any write, so the
    writability probe cannot help).
 
    TWO readers, deliberately, because there are two callers with OPPOSITE needs.
 
-   `read_file_state_exn` lets an I/O failure escape, and is what compaction must
-   use: `compact_store` feeds this result straight back to `write_state_new`, so
-   a reader that degrades to `empty_store` there does not degrade -- it TRUNCATES
-   the user's cache to nothing and renames the empty payload over it.  Letting the
-   exception out instead aborts the rewrite with the file byte-intact, and
-   try_write answers the fallback.  Triggers are not only permissions: EIO, an
-   NFS ESTALE, EMFILE under a parallel build, or Size on a large cache all raise
-   here from an ordinary mode-0644 file.
+   `read_file_state_exn` lets an I/O failure escape, at any point of the scan,
+   and is what compaction must use: `compact_store` feeds this result straight
+   back to `write_state_new`, so a reader that degrades to `empty_store` there
+   does not degrade -- it TRUNCATES the user's cache to nothing and renames the
+   empty payload over it.  Letting the exception out instead aborts the rewrite
+   with the file byte-intact, and try_write answers the fallback.  Triggers are
+   not only permissions: EIO, an NFS ESTALE, or EMFILE under a parallel build
+   all raise here from an ordinary mode-0644 file.
 
    `read_file_state` degrades, and is what the pure read path uses.
 
-   In BOTH, a scan failure still discards: a corrupt or truncated file is
-   treated as empty, which is the pre-existing contract and is unchanged.  The
-   catch-all wraps `scan` only.  `replay` is total, so a raise from it is a bug
-   and must abort compaction rather than be turned into an empty table. *)
+   Nothing in `read_file_state_exn` catches: the scanner skips what is torn,
+   corrupt or undecodable by itself, and with the read inside the scan a catch,
+   in or around it, would turn an I/O failure mid-compaction into a rewrite
+   from an empty or half-read table.  `replay` is total, so a raise from it is a bug and must abort
+   compaction too.  An interrupt passes through the scanner. *)
 fun read_file_state_exn path =
-  if not (File.is_file path) then empty_store
-  else
-    let val raw = Bytes.content (Bytes.read path)   (* I/O failure escapes, by design *)
-     in if is_new_format raw
-        then replay (\<^try>\<open>scan raw catch _ => []\<close>)
-        else empty_store
-    end
+  if File.is_file path then scan_file replay path empty_store else empty_store
 
 fun read_file_state path =
   \<^try>\<open>read_file_state_exn path catch _ => empty_store\<close>
@@ -414,15 +427,14 @@ fun read_file_state path =
    The temp file name carries the pid so two processes compacting the same
    theory never write the same temp path; it is read per call, since a
    top-level value would be the pid of the process that built the heap.
-   File.write neither unlinks nor truncates back on failure, so a failed rename
-   (or a mid-write ENOSPC) would orphan the temp file; unlink it and rethrow,
-   leaving the verdict to the caller's guard. *)
+   File.write_list neither unlinks nor truncates back on failure, so a failed
+   rename (or a mid-write ENOSPC) would orphan the temp file; unlink it and
+   rethrow, leaving the verdict to the caller's guard. *)
 fun write_state_new path (proofs : proof_record Symtab.table) =
-  let val payload =
-        String.concat (Symtab.fold (fn (id, r) => fn acc => put_frame id r :: acc) proofs [])
+  let val frames = Symtab.fold (fn (id, r) => cons (put_frame id r)) proofs []
       val tmp = Path.ext ("tmp." ^ string_of_int (PolyML.ml_pid ())) path
    in \<^try>\<open>
-        (File.write tmp payload;
+        (File.write_list tmp frames;
          OS.FileSys.rename {old = File.platform_path tmp, new = File.platform_path path})
         catch exn => (\<^try>\<open>File.rm tmp\<close>; Exn.reraise exn)\<close>
   end

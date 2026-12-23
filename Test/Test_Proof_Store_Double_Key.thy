@@ -19,7 +19,11 @@ val thy = \<^theory>
 val ctxt = \<^context>
 val path = S.store_path thy
 
-fun frames () = if File.is_file path then F.scan (Bytes.content (Bytes.read path)) else []
+fun frames () = if File.is_file path then rev (F.scan_file cons path []) else []
+(*BinPrimIO.openVector reads one byte per chunk, so a scan of it crosses every chunk boundary*)
+fun stream_of s =
+  BinIO.mkInstream (BinIO.StreamIO.mkInstream (BinPrimIO.openVector (Byte.stringToBytes s),
+                                               Word8Vector.fromList []))
 fun puts_of id =
   map_filter (fn F.PUT (r as {id = id', ...}) => if id' = id then SOME r else NONE | _ => NONE)
              (frames ())
@@ -71,9 +75,9 @@ val _ = assert (F.decode_record (tag3_payload ("x", SOME h2b, 8, "q"))
 
 (*3: a mixed buffer scans in file order*)
 val r3 = F.PUT {id = "y", hash = SOME (digest "y"), cpu_ms = 9, wall_ms = 10, proof = "r"}
-val _ = assert (F.scan (F.frame (tag1_payload ("x", 7, "q"))
-                        ^ F.frame (F.encode_record r3)
-                        ^ F.encode_tombstone "x")
+val _ = assert (rev (F.scan cons (stream_of (F.frame (tag1_payload ("x", 7, "q"))
+                                              ^ F.frame (F.encode_record r3)
+                                              ^ F.encode_tombstone "x")) [])
                 = [F.PUT {id = "x", hash = NONE, cpu_ms = 7, wall_ms = 7, proof = "q"}, r3, F.TOMB "x"]) "test3 scan"
 \<close>
 
