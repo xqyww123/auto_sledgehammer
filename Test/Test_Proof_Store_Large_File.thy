@@ -30,7 +30,7 @@ fun changed s i d =
   ^ String.extract (s, i + 1, NONE)
 \<close>
 
-section \<open>Scanner: A1-A8\<close>
+section \<open>Scanner: A1-A11\<close>
 
 ML \<open>
 val six = [record "a" 3, F.TOMB "a", record "b" 40, record "c" 0, record "a" 17, F.TOMB "zz"]
@@ -102,6 +102,56 @@ text \<open>
   The length guard (\<open>len > String.maxSize - 4\<close>) can be seen only with more than
   \<open>String.maxSize\<close> bytes behind the header, because \<open>inputN\<close> reads to the end of
   the stream for any non-negative count; its case is in B1.
+\<close>
+
+ML \<open>
+(*the crc as 4147fec computed it, a Word32 register*)
+local
+  val crc_table : Word32.word Vector.vector =
+    Vector.tabulate (256, fn n =>
+      let fun loop (c, 0) = c
+            | loop (c, k) =
+                loop (if Word32.andb (c, 0w1) = 0w1
+                      then Word32.xorb (0wxEDB88320, Word32.>> (c, 0w1))
+                      else Word32.>> (c, 0w1), k - 1)
+       in loop (Word32.fromInt n, 8) end)
+in
+fun crc32_reference (s : string) : Word32.word =
+  Word32.xorb (
+    Word8Vector.foldl (fn (b, c) =>
+        Word32.xorb (Word32.>> (c, 0w8),
+          Vector.sub (crc_table,
+            Word32.toInt (Word32.andb (Word32.xorb (c, Word32.fromInt (Word8.toInt b)), 0wxFF)))))
+      0wxFFFFFFFF (Byte.stringToBytes s),
+    0wxFFFFFFFF)
+end
+
+(*A9: the standard check value; nothing to sum*)
+val _ = assert (F.crc32 ["123456789"] = 0wxCBF43926) "A9 check value"
+val _ = assert (F.crc32 [] = 0w0 andalso F.crc32 [""] = 0w0) "A9 empty"
+
+(*A10: every prefix of a buffer that holds every byte value, whole and cut in two at every position*)
+val every_byte = String.implode (map (fn i => Char.chr ((i * 167 + 13) mod 256)) (0 upto 299))
+val _ = List.app (fn n =>
+          let val s = String.substring (every_byte, 0, n)
+              val c = crc32_reference s
+           in assert (F.crc32 [s] = c) ("A10 length " ^ string_of_int n);
+              List.app (fn k =>
+                assert (F.crc32 [String.substring (s, 0, k), String.extract (s, k, NONE)] = c)
+                  ("A10 length " ^ string_of_int n ^ " cut at " ^ string_of_int k)) (0 upto n)
+          end) (0 upto 300)
+
+(*A11: two frames as 4147fec wrote them*)
+fun unhex s =
+  String.implode (map (fn i => Char.chr (the (StringCvt.scanString (Int.scan StringCvt.HEX)
+                                                (String.substring (s, 2 * i, 2)))))
+                      (0 upto size s div 2 - 1))
+val put_k = {id = "k", hash = NONE, cpu_ms = 1, wall_ms = 2, proof = "by simp"}
+val put_4147fec = unhex "6ABCDEF60000001168E230E3920494A16BC0920102A762792073696D70"
+val tomb_4147fec = unhex "6ABCDEF600000004E913B1909202A16B"
+val _ = assert (F.encode_put put_k = put_4147fec andalso F.encode_tombstone "k" = tomb_4147fec)
+          "A11 written as before"
+val _ = assert (scan (put_4147fec ^ tomb_4147fec) = [F.PUT put_k, F.TOMB "k"]) "A11 read as before"
 \<close>
 
 section \<open>Store: B1-B6\<close>

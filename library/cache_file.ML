@@ -62,8 +62,11 @@ fun rd_be32 (s, i) =
 val MAGIC = be32 magic_word
 val magic0 = String.sub (MAGIC, 0)
 
+(* The register is kept as its low byte and the 24 bits above it, in tagged
+   words: where Word.wordSize = 31 a Word32 is boxed, and would allocate at
+   every byte. *)
 local
-  val crc_table : Word32.word Vector.vector =
+  val table : Word32.word Vector.vector =
     Vector.tabulate (256, fn n =>
       let fun loop (c, 0) = c
             | loop (c, k) =
@@ -71,15 +74,26 @@ local
                       then Word32.xorb (0wxEDB88320, Word32.>> (c, 0w1))
                       else Word32.>> (c, 0w1), k - 1)
        in loop (Word32.fromInt n, 8) end)
+  val word = Word.fromLargeWord o Word32.toLargeWord
+  val word32 = Word32.fromLargeWord o Word.toLargeWord
+  val table_top = Vector.map (fn c => word (Word32.>> (c, 0w8))) table
+  val table_low = Vector.map (fn c => word (Word32.andb (c, 0wxFF))) table
+  fun update s (top, low) =
+    let
+      val n = size s
+      fun loop i top low =
+        if i = n then (top, low)
+        else
+          let val x = Word.toInt (Word.xorb (low, Word.fromInt (Char.ord (String.sub (s, i)))))
+           in loop (i + 1) (Word.xorb (Word.>> (top, 0w8), Vector.sub (table_top, x)))
+                           (Word.xorb (Word.andb (top, 0wxFF), Vector.sub (table_low, x)))
+          end
+    in loop 0 top low end
 in
-fun crc32 (s : string) : Word32.word =
-  Word32.xorb (
-    Word8Vector.foldl (fn (b, c) =>
-        Word32.xorb (Word32.>> (c, 0w8),
-          Vector.sub (crc_table,
-            Word32.toInt (Word32.andb (Word32.xorb (c, Word32.fromInt (Word8.toInt b)), 0wxFF)))))
-      0wxFFFFFFFF (Byte.stringToBytes s),
-    0wxFFFFFFFF)
+(* the crc of the strings' concatenation *)
+fun crc32 (ss : string list) : Word32.word =
+  let val (top, low) = fold update ss (0wxFFFFFF, 0wxFF)
+   in Word32.xorb (Word32.orb (Word32.<< (word32 top, 0w8), word32 low), 0wxFFFFFFFF) end
 end
 
 datatype record =
@@ -119,7 +133,9 @@ end
 
 fun frame payload =
   let val len_bytes = be32 (Word32.fromInt (size payload))
-   in MAGIC ^ len_bytes ^ be32 (crc32 (len_bytes ^ payload)) ^ payload end
+   in MAGIC ^ len_bytes ^ be32 (crc32 [len_bytes, payload]) ^ payload end
+
+fun frame_size payload = 12 + size payload
 
 fun encode_put r = frame (encode_record (PUT r))
 fun encode_tombstone id = frame (encode_record (TOMB id))
@@ -161,7 +177,7 @@ fun scan f stream a =
                     else
                       let val (payload, rest) = take len body
                        in if size payload < len then resync ()     (* len overruns: false/torn *)
-                          else if crc32 (len_bytes ^ payload) <> crc
+                          else if crc32 [len_bytes, payload] <> crc
                           then resync ()                           (* crc mismatch: false/torn *)
                           else (case try decode_record payload of
                                   SOME r => loop rest (f r a)
@@ -175,6 +191,9 @@ fun scan f stream a =
 end
 
 fun scan_file f path a = File_Stream.open_input (fn stream => scan f stream a) path
+
+(* whether rewriting a file of `file` bytes as its `live` bytes at least halves it *)
+fun worth_compacting {file, live} = live < file andalso 2 * live <= file
 
 end
 
@@ -211,8 +230,7 @@ type proof_cache = times * string
   invalidate_proof_cache_by_hash.  See ai-artifacts/PROOF_STORE_DOUBLE_KEY_PLAN.md.*)
 type proof_record = {hash: Hasher.digest option, time: times, proof: string}
 type store = {proofs: proof_record Symtab.table,
-              by_hash: proof_cache Hasher.Tab.table,
-              async_tasks: Task_Queue.task list}
+              by_hash: proof_cache Hasher.Tab.table}
 
 (*Where this theory's store file lives.  Exported because user-facing messages
   name that path, and the naming convention must have exactly one source.*)
@@ -220,6 +238,7 @@ val store_path : theory -> Path.T
 
 val get_store : theory -> store
 val force_reload : theory -> store
+(*The theory's end waits for the task before its store work; no file is touched.*)
 val register_async_task : Task_Queue.task -> theory -> unit
 
 val compact_and_store : theory -> unit
@@ -315,10 +334,9 @@ fun string_of_times ({thread_cpu, wall} : times) =
 type proof_cache = times * string
 type proof_record = {hash: Hasher.digest option, time: times, proof: string}
 type store = {proofs: proof_record Symtab.table,
-              by_hash: proof_cache Hasher.Tab.table,
-              async_tasks: Task_Queue.task list}
+              by_hash: proof_cache Hasher.Tab.table}
 
-val empty_store = {proofs = Symtab.empty, by_hash = Hasher.Tab.empty, async_tasks = []} : store
+val empty_store = {proofs = Symtab.empty, by_hash = Hasher.Tab.empty} : store
 
 open Proof_Store_Format  (*MAGIC, crc32, frame, scan, encode_put, encode_tombstone, ...*)
 
@@ -329,24 +347,17 @@ open Proof_Store_Format  (*MAGIC, crc32, frame, scan, encode_put, encode_tombsto
   them fails under its shifted id and would delete the very entry its
   successor is about to look up.  Hence the single deletion is
   store_forget_hash, reached only when a by_hash hit itself failed to replay.*)
-fun store_update_proof (id, r : proof_record) ({proofs, by_hash, async_tasks}:store)
+fun store_update_proof (id, r : proof_record) ({proofs, by_hash}:store)
       = {proofs = Symtab.update (id, r) proofs,
          by_hash = (case #hash r of
                       SOME h => Hasher.Tab.update (h, (#time r, #proof r)) by_hash
-                    | NONE => by_hash),
-         async_tasks = async_tasks} : store
+                    | NONE => by_hash)} : store
 
-(*Dropping async_tasks here predates the second key and its reason is not
-  recorded; the effect is that Theory.at_end then sees no registered task and
-  compacts at once instead of deferring.  Kept as it was: a separate question.*)
-fun store_invalidate_proof id ({proofs, by_hash, ...}:store)
-      = {proofs = Symtab.delete_safe id proofs, by_hash = by_hash, async_tasks = []} : store
+fun store_invalidate_proof id ({proofs, by_hash}:store)
+      = {proofs = Symtab.delete_safe id proofs, by_hash = by_hash} : store
 
-fun store_forget_hash h ({proofs, by_hash, async_tasks}:store)
-      = {proofs = proofs, by_hash = Hasher.Tab.delete_safe h by_hash, async_tasks = async_tasks} : store
-
-fun store_add_async task ({proofs, by_hash, async_tasks}:store)
-      = {proofs = proofs, by_hash = by_hash, async_tasks = task :: async_tasks} : store
+fun store_forget_hash h ({proofs, by_hash}:store)
+      = {proofs = proofs, by_hash = Hasher.Tab.delete_safe h by_hash} : store
 
 (*The step of folding a file's records, in file order, into a store: last
   write wins, TOMB deletes the id.  Total by construction -- a raise here would
@@ -355,10 +366,21 @@ fun replay (PUT {id, hash, cpu_ms, wall_ms, proof}) =
       store_update_proof (id, {hash = hash, time = times_of_ms (cpu_ms, wall_ms), proof = proof})
   | replay (TOMB id) = store_invalidate_proof id
 
-(*The one conversion from a live record back to a frame.*)
-fun put_frame id ({hash, time, proof} : proof_record) =
+(*The one conversion from a live record back to a payload.*)
+fun put_payload id ({hash, time, proof} : proof_record) =
   let val (cpu_ms, wall_ms) = ms_of_times time
-   in encode_put {id = id, hash = hash, cpu_ms = cpu_ms, wall_ms = wall_ms, proof = proof} end
+   in encode_record (PUT {id = id, hash = hash, cpu_ms = cpu_ms, wall_ms = wall_ms, proof = proof}) end
+
+val put_frame = frame oo put_payload
+
+(*the bytes of the file that a rewrite of these records leaves*)
+fun live_bytes proofs = Symtab.fold (fn (id, r) => Integer.add (frame_size (put_payload id r))) proofs 0
+
+(*0 if there is no such file*)
+fun file_bytes path = \<^try>\<open>OS.FileSys.fileSize (File.platform_path path) catch _ => 0\<close>
+
+(*The rule of theory end: a rewrite must at least halve the file.*)
+fun halves path proofs = worth_compacting {file = file_bytes path, live = live_bytes proofs}
 
 fun store_base thy =
       Path.append (Resources.master_directory thy) (Path.basic (Context.theory_name {long=false} thy))
@@ -568,11 +590,11 @@ fun try_write thy fallback body =
    empty_store on an I/O failure would hand write_state_new an empty table and
    silently write the legacy content away.
 
-   CALL IT from the five public entry points only, at the very top of their
-   bodies -- NEVER from load_store_raw / get_store_i (lock order is
-   v -> openning_stores; calling it there closes the cycle) and never
-   inside append_record's or compact_store's `Synchronized.change v` body
-   (that var is not reentrant). *)
+   CALL IT from the four public entry points only, at the very top of their
+   bodies (get_store only when it loads) -- NEVER from load_store_raw /
+   get_store_i (lock order is v -> openning_stores; calling it there closes the
+   cycle) and never inside append_record's or compact_store's
+   `Synchronized.change v` body (that var is not reentrant). *)
 fun migrate_legacy thy =
   let val new_path = store_path thy
       val old_path = legacy_cache_path thy
@@ -614,17 +636,21 @@ fun append_record thy bytes =
   end
 
 (* Compaction: under the mutex, re-read the file (capturing every append and
-   tombstone so far), replay to the deduped live set, and atomically rewrite
-   as a fresh new-format file. Also upgrades a never-appended legacy file.
+   tombstone so far), replay to the deduped live set, and -- if `worth` says so
+   of the file and that set -- atomically rewrite as a fresh new-format file.
    Goes through try_write like append_record -- this is what protects the
-   Theory.at_end hook below, whose deferred Future.forks branch would otherwise
-   surface an IO.Io as a spurious error long after the theory has finished. *)
-fun compact_store thy =
+   theory-end work below (the end wrapper's deferred Future.forks branch, the
+   consolidation hook), which would otherwise surface an IO.Io as a spurious
+   error long after the theory has finished. *)
+fun compact_store worth thy =
   let val path = store_path thy
       val v = store_append_lock (store_file_key thy)
    in Synchronized.change v (fn confirmed =>
         try_write thy confirmed (fn () =>
-          (if File.is_file path then write_state_new path (#proofs (read_file_state_exn path)) else ();
+          (if File.is_file path then
+             let val proofs = #proofs (read_file_state_exn path)
+              in if worth path proofs then write_state_new path proofs else () end
+           else ();
            true)))
   end
 
@@ -645,10 +671,10 @@ fun compact_store thy =
    evidence and the collision count would be a constant zero.  Hence
    store_invalidate_proof, force_reload and invalidate_store all leave it
    alone; close_store drops it whenever the theory is begun again in this
-   process (a re-executed header, a changed import, a reload) and at theory
-   end.  A PIDE evaluation cancelled mid-theory and resumed does not begin
-   the theory again, so one stale mark can survive there and cost at most
-   one spurious warning.
+   process (a re-executed header, a changed import, a reload), at theory end
+   and when the theory is consolidated.  A PIDE evaluation cancelled
+   mid-theory and resumed does not begin the theory again, so one stale mark
+   can survive there and cost at most one spurious warning.
 
    A write that leaves the live record byte-identical installs nothing, and
    marks nothing either.  A writer that rewrites its own key by design
@@ -672,8 +698,12 @@ fun proof_mark (t : times, text) : mark =
 fun written_of tab name =
   case Symtab.lookup tab name of SOME (_, _, w) => w | NONE => Symtab.empty
 
+(*the bool: whether this evaluation appended a frame, or removed the file*)
 val openning_stores : (store * bool * written) Symtab.table Synchronized.var
   = Synchronized.var "\<phi>-System.openning_stores" Symtab.empty
+
+fun open_entry thy =
+  Symtab.lookup (Synchronized.value openning_stores) (Context.theory_name {long=true} thy)
 
 (* Read fallback: where migration could not run (an unwritable location) the new
    file simply is not there, and the legacy one still holds every record -- so
@@ -689,9 +719,10 @@ fun force_reload thy =
   Synchronized.change_result openning_stores (fn tab =>
     let val name = Context.theory_name {long=true} thy
         val c = load_store_raw thy
-        (*re-reading the file says nothing about what this session wrote*)
-        val w = written_of tab name
-     in (c, Symtab.update (name, (c, false, w)) tab) end ))
+        (*re-reading the file says nothing about what this session wrote or appended*)
+        val (appended, w) = case Symtab.lookup tab name of SOME (_, a, w) => (a, w)
+                                                         | NONE => (false, Symtab.empty)
+     in (c, Symtab.update (name, (c, appended, w)) tab) end ))
 
 (*The whole entry, for the writer that needs the written table too; get_store_i
   is the same thing for the readers that only want the store.*)
@@ -704,23 +735,32 @@ fun get_entry_i thy tab =
 fun get_store_i thy tab =
   let val ((c, _, _), tab') = get_entry_i thy tab in (c, tab') end
 
+(*A table already loaded answers without touching a file.*)
 fun get_store thy =
- (migrate_legacy thy;                                        (*D44*)
-  Synchronized.change_result openning_stores (get_store_i thy))
+  case open_entry thy of
+    SOME (c, _, _) => c
+  | NONE => (migrate_legacy thy;                             (*D44*)
+             Synchronized.change_result openning_stores (get_store_i thy))
+
+(*The async proof tasks registered in each theory's evaluation: its end waits
+  for them before end_store.  Registering touches no file.*)
+val async_tasks : Task_Queue.task list Symtab.table Synchronized.var
+  = Synchronized.var "\<phi>-System.async_tasks" Symtab.empty
 
 fun register_async_task task thy =
+  Synchronized.change async_tasks (Symtab.cons_list (Context.theory_name {long=true} thy, task))
+
+fun registered_async_tasks thy =
+  Symtab.lookup_list (Synchronized.value async_tasks) (Context.theory_name {long=true} thy)
+
+fun forget_async_tasks tasks thy =
   let val name = Context.theory_name {long=true} thy
-      val _ = migrate_legacy thy                             (*D44*)
-   in Synchronized.change openning_stores (fn tab =>
-      case Symtab.lookup tab name
-        of SOME (c, flag, w) => Symtab.update (name, (store_add_async task c, flag, w)) tab
-         | _ => let val c = store_add_async task (load_store_raw thy)
-                 in Symtab.update_new (name, (c, false, Symtab.empty)) tab end )
-  end
+   in Synchronized.change async_tasks
+        (fold (fn task => Symtab.remove_list Task_Queue.eq_task (name, task)) tasks) end
 
 (* Persistence is now continuous (each update appends immediately), so storing
    is just compaction; closing just drops the in-memory entry. *)
-fun compact_and_store thy = compact_store thy
+fun compact_and_store thy = compact_store (K (K true)) thy
 
 fun close_store thy =
   (* Only the in-memory proof table is per-theory state to drop here.  There is no
@@ -869,31 +909,55 @@ fun check_cache doc_id ctxt =
 (*TODO: maybe we need some way to clean up unused cache entries.*)
 
 
-(* At theory end, compact the append log (dedup + drop superseded/tombstoned
-   records). Appends are already durable, so we only defer the COMPACTION behind
-   still-running async proof tasks REGISTERED via register_async_task: it lets
-   those tasks' appends land before we rewrite. A late append from a registered
-   task after store_and_close still goes to disk durably; it would re-insert a
-   stale in-memory openning_stores entry (harmless, dropped next load) -- the
-   deferral keeps that from happening for the registered tasks. *)
-val _ = Theory.setup (Theory.at_end (fn thy => (
-  let val tasks = #async_tasks (get_store thy)
-    in if null tasks then (compact_store thy; close_store thy)
-       else ((* tracing "There are asynchronous proof tasks. The proof cache will be compacted \
-                       \once they are finished." ; *)
-             Future.forks {name=\<^unchecked_name>\<open>\<phi>System.compact_store\<close>, group=NONE, deps = tasks, pri=1, interrupts=false}
-              [(fn _ => (compact_store thy; close_store thy
-                         (* ; tracing "The proof cache has been compacted." *)))] ;
-            ())
-    end
-  ; NONE)))
+(* The store's work at theory end, and again when the theory is consolidated.
+   Only an evaluation that appended compacts, and only if that at least halves
+   the file: tested first on the table in memory, and decided on the file read
+   again. *)
+fun end_store thy =
+ ((case open_entry thy of
+     SOME (c, true, _) =>
+       if halves (store_path thy) (#proofs c) then compact_store halves thy else ()
+   | _ => ());
+  close_store thy)
+
+(* Theory.end_theory repeats the end wrappers until a pass changes nothing; the
+   flag makes end_store run once per theory end, as Global_Theory's own end
+   wrapper does. *)
+structure Store_Ended = Theory_Data
+(
+  type T = bool
+  val empty = false
+  val merge = K false
+)
+
+(* The end wrapper defers end_store until the async proof tasks registered via
+   register_async_task have finished, so that their appends land first.  A later
+   use of the store opens the entry again; see the hook below. *)
+val _ = Theory.setup (Theory.at_end (fn thy =>
+  if Store_Ended.get thy then NONE
+  else
+   ((case registered_async_tasks thy of
+       [] => end_store thy
+     | tasks =>
+         ignore (Future.forks {name = \<^unchecked_name>\<open>\<phi>System.compact_store\<close>, group = NONE,
+                               deps = tasks, pri = 1, interrupts = false}
+                   [fn () => (end_store thy; forget_async_tasks tasks thy)]));
+    SOME (Store_Ended.put true thy))))
 
 (* When a theory is begun again in this process, drop whatever its earlier
-   evaluation left in memory -- its store table and its collision marks -- so
-   that they do not pass for this evaluation's; the store reloads from the file
-   on first use.  (A PIDE evaluation cancelled mid-theory and resumed does not
-   begin the theory again: see `written`.) *)
-val _ = Theory.setup (Theory.at_begin (fn thy => (close_store thy; NONE)))
+   evaluation left in memory -- its store table, its collision marks and its
+   registered tasks -- so that they do not pass for this evaluation's; the store
+   reloads from the file on first use.  (A PIDE evaluation cancelled mid-theory
+   and resumed does not begin the theory again: see `written`.) *)
+val _ = Theory.setup (Theory.at_begin (fn thy =>
+ (close_store thy;
+  Synchronized.change async_tasks (Symtab.delete_safe (Context.theory_name {long=true} thy));
+  if Store_Ended.get thy then SOME (Store_Ended.put false thy) else NONE)))
+
+(* Proofs that Isabelle forks use the store after the end wrapper and open the
+   entry again.  They are finished when the theory is consolidated: end_store
+   once more.  With no entry it does nothing. *)
+val _ = (Theory.setup o Thy_Presentation.add_hook) (K end_store)
 
 (* Guard the factor: timeout_scale is a user-settable real, and 0 (or a
    negative) would blow up or negate every stored time.  Both scalings are
