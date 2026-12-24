@@ -139,9 +139,11 @@ requirements:
     # Performant_Isabelle_HOL.SSymb.  Without this the session does not build at all.
     #
     # The bound names the performant-ml series this session is built and tested
-    # against: 0.2.x up to auto-sledgehammer 0.3.0, 0.3.x from 0.3.1 on.  0.3.0 only
-    # adds to the library (Theory_Hash, XXHash, Theory.resolve_theory), and this
-    # session uses none of it.
+    # against: 0.2.x up to auto-sledgehammer 0.3.0, 0.3.x from 0.3.1 on.  >=0.3.1:
+    # Auto_Sledgehammer.thy takes the concept hooks through @{optional_feature}, which
+    # first ships in 0.3.1.  Superseded floor, for the record: >=0.3.0 was the series'
+    # first release, which only adds to the library (Theory_Hash, XXHash,
+    # Theory.resolve_theory), none of it used here.
     #
     # Bounded for the same reason as `isabelle` above, and the coupling is direct ML,
     # not merely session-level: library/looping_simp.ML:76 calls
@@ -151,7 +153,7 @@ requirements:
     # green and fail later inside `isabelle build`.  An explicit bound is the only
     # mechanism available: performant-ml declares no run_exports, and this package is
     # noarch source-only with no host dependency, so run_exports could never fire.
-    - isabelle-performant-ml >=0.3.0,<0.4.0
+    - isabelle-performant-ml >=0.3.1,<0.4.0
 
   # On the proof cache under a conda prefix -- handled upstream, not worked around here.
   #
