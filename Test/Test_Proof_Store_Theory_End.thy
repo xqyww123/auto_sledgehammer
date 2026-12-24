@@ -5,7 +5,8 @@ begin
 text \<open>
   The proof store at a theory's end and when the theory is consolidated: only an
   evaluation that appended rewrites the store file, and only if the rewrite at least
-  halves it.  Each child theory lives in a temporary directory, removed when its block
+  halves it; and a store written by path (W1-W2, T15: ai-artifacts/PROOF_REPLAY_PLAN.md
+  section 5).  Each child theory lives in a temporary directory, removed when its block
   ends.  "As it was" means the same bytes and the same file id: a rewrite goes through
   a rename, so it changes the id even when the bytes come out equal.
 \<close>
@@ -358,6 +359,56 @@ val _ = Isabelle_System.with_tmp_dir "proof_store" (fn dir =>
     val _ = assert (as_it_was p file0) "T14 a reader leaves the file as it was"
     val _ = File.append p (put "x" 5)
     val _ = assert (is_some (S.get_cached_proof thy "x")) "T14 the entry of a lookup was dropped"
+  in () end)
+\<close>
+
+section \<open>Writing a store by path: W1-W2\<close>
+
+ML \<open>
+val _ = Isabelle_System.with_tmp_dir "proof_store" (fn dir =>
+  let
+    (*W1: frames written to a fresh path are read back by the store of a theory there*)
+    val p = S.store_file dir "W"
+    val h = Hasher.string "goal W"
+    val _ = S.append_store_file p ("k1", {hash = SOME h, time = S.times_of_ms (1, 2), proof = "p1"})
+    val _ = S.append_store_file p ("k2", {hash = NONE, time = S.times_of_ms (3, 4), proof = "p2"})
+    val thy = child dir "W"
+    val _ = assert (File.eq (S.store_path thy, p)) "W1 the theory's store"
+    val _ = assert (S.get_cached_proof thy "k1" = SOME (S.times_of_ms (1, 2), "p1")
+                    andalso S.get_cached_proof thy "k2" = SOME (S.times_of_ms (3, 4), "p2")
+                    andalso S.get_cached_proof_by_hash thy h = SOME (S.times_of_ms (1, 2), "p1"))
+              "W1 read back"
+
+    (*W2: a write to a path whose directory does not exist raises*)
+    val absent = S.store_file (Path.append dir (Path.basic "absent")) "W"
+    val _ = assert (not (can (S.append_store_file absent) ("k", {hash = NONE, time = S.times_of_ms (1, 2),
+                                                               proof = "p"})))
+              "W2 raises"
+  in () end)
+\<close>
+
+section \<open>After \<open>stored_proof\<close>: T15\<close>
+
+ML \<open>
+(*a theory that only runs stored_proof leaves the store as append_store_file wrote it, though a
+  rewrite would halve it*)
+val _ = Isabelle_System.with_tmp_dir "proof_store" (fn dir =>
+  let
+    val p = S.store_file dir "SP"
+    val _ = List.app (fn _ =>
+              S.append_store_file p ("k", {hash = NONE, time = S.times_of_ms (1, 2), proof = "(simp)[1]"}))
+            (1 upto 4)
+    val file0 = snapshot p
+    val thy = child dir "SP"
+    val ctxt = Proof_Context.init_global thy
+    val kws = Keyword.no_major_keywords (Thy_Header.get_keywords thy)
+    val goal = Goal.init (Thm.cterm_of ctxt \<^prop>\<open>(x::nat) + 0 = x\<close>)
+    val (_, (_, st)) =
+      Phi_Sledgehammer_Solver.eval_prf_str kws 1
+        {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 60)} "stored_proof k" (ctxt, goal)
+    val _ = assert (Thm.no_prems st) "T15 replayed"
+    val _ = Theory.end_theory thy
+    val _ = assert (as_it_was p file0) "T15 the file as it was written"
   in () end)
 \<close>
 

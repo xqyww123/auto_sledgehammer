@@ -233,8 +233,14 @@ type store = {proofs: proof_record Symtab.table,
               by_hash: proof_cache Hasher.Tab.table}
 
 (*Where this theory's store file lives.  Exported because user-facing messages
-  name that path, and the naming convention must have exactly one source.*)
+  name that path, and the naming convention must have exactly one source:
+  store_file, the store of a theory of this short name in this directory.*)
 val store_path : theory -> Path.T
+val store_file : Path.T -> string -> Path.T
+(*One PUT frame appended, the file made if absent; a failure raises.  For a writer
+  outside any theory (TAT's compile): no mutex, no writability probe, no format
+  check, and no theory's entry opened, so no theory end compacts for it.*)
+val append_store_file : Path.T -> proof_id * proof_record -> unit
 
 val get_store : theory -> store
 val force_reload : theory -> store
@@ -247,7 +253,8 @@ val invalidate_store : theory -> unit
 (* val check_cache : string (*Document_ID*) -> Proof.context -> unit *)
 val report_cache_is_outdated : bool (*whether warn*) -> theory -> unit
 
-(*Each key fails on its own: a record that does not replay under its id is
+(*Each key fails on its own: under a lookup that maintains the store
+  (store_access below), a record that does not replay under its id is
   tombstoned (invalidate_proof_cache: the id is gone, the digest entry stays --
   the text is still a proof of that goal), a by_hash entry that does not replay
   is forgotten in memory only (invalidate_proof_cache_by_hash: no frame, the
@@ -269,11 +276,11 @@ type proof = string
   own kind.  The thread CPU limit is 1.5 x the recorded CPU time plus a slack
   for a machine busier now than then; the wall limit is 2 x the recorded wall
   time plus 3 s, the only one that can fire on a replay whose CPU stands still
-  (an external solver, a loaded machine).  Overrunning either invalidates the
-  entry and re-searches the proof from scratch.  Both are NOMINAL times:
-  Thread_CPU.apply multiplies this machine's timeout_scale in itself -- so
-  never multiply the factor in here.  replay_limits_with takes the slack;
-  replay_limits is the store's own (1 s).*)
+  (an external solver, a loaded machine).  Overrunning either fails the
+  replay; what a lookup then writes is its store_access (below).  Both are
+  NOMINAL times: Thread_CPU.apply multiplies this machine's timeout_scale in
+  itself -- so never multiply the factor in here.  replay_limits_with takes
+  the slack; replay_limits is the store's own (1 s).*)
 type replay_limits = {thread_cpu: Time.time, wall: Time.time option}
 val replay_limits_with : Time.time (*slack*) -> times -> replay_limits
 val replay_limits : times -> replay_limits
@@ -282,8 +289,8 @@ val replay_limits : times -> replay_limits
   timeout_scale, so what lands in the store is standard-machine time and a slow
   machine does not hand every other machine an inflated replay budget.  Every
   write point must pass its measurement through this before storing it.
-  machine_time is its inverse, for the one reader that must hand a stored
-  record back out as a measurement on this machine's clock.*)
+  machine_time is its inverse: a stored record's times on this machine's clock,
+  as auto and all_auto hand them back on a hit.*)
 val standard_time : times -> times
 val machine_time : times -> times
 
@@ -293,21 +300,25 @@ val machine_time : times -> times
   point that forks records far less CPU than the replay will cost.*)
 val timing : ('a -> 'b) -> 'a -> times * 'b
 
-val try_cached_proof_by_hash :
-         (replay_limits -> proof -> context_state -> context_state option) (*evaluator*)
-      -> (string option (*original cached proof*) -> (times * proof) * context_state)
-      -> context_state
-      -> (times * proof) * context_state
+(*What a lookup may write.  Maintain tombstones an id, and forgets a hash entry,
+  whose record failed to replay; Maintain_And_Promote also writes a record that
+  replayed by hash under the id.  Only Read_Only writes nothing, so only it keeps
+  a build on a loaded machine, where a sound proof may overrun its limits, from
+  deleting what the compile wrote.*)
+datatype store_access = Read_Only | Maintain | Maintain_And_Promote
 
-(*Variant keyed by Hasher.goal_at i — caches a per-subgoal proof.
-  Use i = 0 to mean "the whole sequent";
-  use i >= 1 to key on the i-th subgoal in isolation.*)
-val try_cached_proof_by_hash_at :
-         int (*subgoal index, 0 = whole sequent*)
-      -> (replay_limits -> proof -> context_state -> context_state option) (*evaluator*)
-      -> (string option (*original cached proof*) -> (times * proof) * context_state)
-      -> context_state
-      -> (times * proof) * context_state
+(*The one lookup: the record under the id, then the hash index's record when a
+  hash is given -- unless it is the record that just failed by id, which counts as
+  failed without a replay.  Each replay runs under handle Timeout.TIMEOUT => NONE
+  and derives its own limits from the record's times.  Answers the record that
+  replayed with its result, and the records that failed, each once, in the order
+  tried.  It reads the store whatever enable_proof_store says: each caller keeps
+  its own gate.  ai-artifacts/PROOF_REPLAY_PLAN.md section 2.1.*)
+val lookup_cached_proof :
+      {id: proof_id, hash: Hasher.digest option, access: store_access}
+   -> (context_state -> times * proof -> context_state option) (*the replay*)
+   -> context_state
+   -> ((times * proof) * context_state) option * (times * proof) list
 
 val enable_proof_store : bool Config.T
 
@@ -382,14 +393,16 @@ fun file_bytes path = \<^try>\<open>OS.FileSys.fileSize (File.platform_path path
 (*The rule of theory end: a rewrite must at least halve the file.*)
 fun halves path proofs = worth_compacting {file = file_bytes path, live = live_bytes proofs}
 
-fun store_base thy =
-      Path.append (Resources.master_directory thy) (Path.basic (Context.theory_name {long=false} thy))
+fun store_file dir name = Path.ext "proof-store" (Path.append dir (Path.basic name))
 
-fun store_path thy = Path.ext "proof-store" (store_base thy)
+fun store_path thy =
+      store_file (Resources.master_directory thy) (Context.theory_name {long=false} thy)
+
+fun append_store_file path (id, r) = File.append path (put_frame id r)
 
 (* The pre-rename file name.  Only ever READ, and only by migrate_legacy on the
    first touch of a theory's store; nothing appends to it again. *)
-fun legacy_cache_path thy = Path.ext "proof-cache" (store_base thy)
+fun legacy_cache_path thy = Path.ext "proof-cache" (Path.drop_ext (store_path thy))
 
 (* Whether the cache location admits the writes this module performs: creating
    the compaction temp file, appending to the data file, unlinking it. Probed
@@ -968,23 +981,6 @@ fun timeout_factor () = Real.max (Timeout.scale (), 0.001)
 val standard_time = map_times (fn t => Time.scale (1.0 / timeout_factor ()) t)
 val machine_time = map_times (fn t => Time.scale (timeout_factor ()) t)
 
-(*** Proof cache by hash ***)
-
-(* prf' carries the RAW measured time; standard_time normalises it once here,
-   so the record holds standard-machine time and the read path (which passes it
-   through replay_limits into Thread_CPU.apply) gets the factor applied exactly
-   once. *)
-fun update_cache_by_hash hash prf' (ctxt, sequent') =
-  let val prf' = apfst standard_time prf' in (
-       (* Silenced: sledgehammer_solver.ML already traces the same message at
-          its record points; this copy was the un-migrated twin.
-       tracing (
-          "Find proof (" ^ hash ^ ", " ^ string_of_times (fst prf') ^ "): " ^
-           (if snd prf' = "" then "classical automation" else "\n" ^ snd prf')
-       ) ; *)
-       update_cached_proof (Proof_Context.theory_of ctxt) {id = Hasher.hex hash, hash = SOME hash, rewrites = false} prf' ;
-       (snd prf', sequent')) end
-
 type proof = string
 type replay_limits = {thread_cpu: Time.time, wall: Time.time option}
 fun replay_limits_with slack ({thread_cpu, wall} : times) =
@@ -996,32 +992,42 @@ fun timing f x =
   let val ({thread_cpu, elapsed, ...}, y) = Thread_CPU.timing f x
   in ({thread_cpu = the_default elapsed thread_cpu, wall = elapsed}, y) end
 
-fun try_cached_proof_by_hash_with_key key_fn evaluator fallback (ctxt, sequent) =
-  let val hash = key_fn (ctxt, sequent)
-      fun fallback' origin_prf =
-            let val (prf', ret) = fallback origin_prf
-             in update_cache_by_hash hash prf' (ctxt, sequent)
-              ; (prf', ret)
-            end
-   in if Config.get ctxt enable_proof_store
-    then case get_cached_proof (Proof_Context.theory_of ctxt) (Hasher.hex hash)
-          of NONE => fallback' NONE
-           | SOME (time,prf) =>
-              let val ctxt' = ctxt (*if prf = "" then ctxt else Phi_Envir.freeze_dynamic_lemmas ctxt*)
-               in case ( evaluator (replay_limits time) prf (ctxt', sequent)
-                         handle Timeout.TIMEOUT _ => NONE )
-                    of SOME ret => ((time,prf), ret)
-                     | NONE => fallback' (SOME prf)
-              end
-    else fallback NONE
+(*** The lookup ***)
+
+datatype store_access = Read_Only | Maintain | Maintain_And_Promote
+
+fun lookup_cached_proof {id, hash, access} replay (cs as (ctxt, _)) =
+  let
+    val thy = Proof_Context.theory_of ctxt
+    val maintain = access <> Read_Only
+    fun replayed s = Option.map (pair s) (replay cs s handle Timeout.TIMEOUT _ => NONE)
+    fun miss failed = (if null failed then tracing ("Proof store miss, " ^ id) else (); (NONE, failed))
+    (*step 2: `failed` holds the record step 1 gave up on*)
+    fun by_hash failed =
+      case hash of
+        NONE => miss failed
+      | SOME h =>
+          case get_cached_proof_by_hash thy h of
+            NONE => miss failed
+          | SOME s =>
+              (tracing ("[store] hash HIT for " ^ Hasher.hex h);
+               case if member (op =) failed s then NONE else replayed s of
+                 SOME r =>
+                   ((if access = Maintain_And_Promote
+                     then update_cached_proof thy {id = id, hash = SOME h, rewrites = false} s
+                     else ());
+                    (SOME r, failed))
+               | NONE =>
+                   ((if maintain then invalidate_proof_cache_by_hash h thy else ());
+                    miss (distinct (op =) (failed @ [s]))))
+  in (*step 1: the id*)
+    case get_cached_proof thy id of
+      NONE => (tracing ("[store] MISS for id " ^ quote id); by_hash [])
+    | SOME s =>
+        (tracing ("[store] HIT for id " ^ quote id);
+         case replayed s of
+           SOME r => (SOME r, [])
+         | NONE => ((if maintain then invalidate_proof_cache true id thy else ()); by_hash [s]))
   end
-
-(* Keyed on the LEADING subgoal, like every other single-goal entry point.  It
-   used to key on Hasher.goal (the whole proposition, conclusion included); that
-   formula is not invariant under the fork/promise transformation and must not
-   survive anywhere, least of all behind an exported name. *)
-val try_cached_proof_by_hash = try_cached_proof_by_hash_with_key (Hasher.goal_at 1)
-
-fun try_cached_proof_by_hash_at i = try_cached_proof_by_hash_with_key (Hasher.goal_at i)
 
 end

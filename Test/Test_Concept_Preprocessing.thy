@@ -44,6 +44,29 @@ in
 end
 \<close>
 
+method_setup search_marked_base = \<open>
+  Scan.succeed (fn _ => Method.CONTEXT_METHOD (fn _ => fn (ctxt, st) =>
+    (ignore (Concept_Search.search_with_counts
+       {max_distance = NONE, closing = Concept_Search.lookup_only} ctxt \<^prop>\<open>marked base\<close>);
+     Seq.single (Seq.Result (ctxt, st)))))
+\<close> "a concept search in the method's context"
+
+ML \<open>
+(*replay_record replays inside a table of its own: each replay makes one, not the caller's*)
+local
+  val made = Unsynchronized.ref 0;
+  val outer =
+    Concept_Search.count_made_for_tests made \<^context> |> Concept.put_slot Concept.New_Table;
+  fun replay () = Phi_Sledgehammer_Solver.replay_record (outer, Goal.init \<^cprop>\<open>True\<close>)
+    (Phi_Proof_Store.times_of_ms (1000, 1000), "(search_marked_base, rule TrueI)");
+  val _ = ignore (Concept_Search.search_with_counts
+    {max_distance = NONE, closing = Concept_Search.lookup_only} outer \<^prop>\<open>marked base\<close>);
+  val _ = \<^assert> (!made = 1);
+in
+  val _ = \<^assert> (is_some (replay ()) andalso !made = 2 andalso is_some (replay ()) andalso !made = 3);
+end
+\<close>
+
 ML \<open>
 local
   structure Solver = Phi_Sledgehammer_Solver

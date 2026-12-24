@@ -74,8 +74,9 @@ type options = {improved      : bool,
    asynchronous case have exactly the same shape and downstream code is written
    once (synchronously it is a Future.value and joins for free).  Do NOT join it
    on the main path -- that turns async back into sync.  The times beside the
-   text are the raw measurement of the replay that produced it, not the
-   standard-machine times written to the store. *)
+   text are on this machine's clock -- a search's own measurement, or on a hit
+   the record's times through machine_time -- and (standard_time times, text)
+   is the record under the call's id whenever there is one. *)
 val auto     : options -> Proof.context -> thm -> (Phi_Proof_Store.times * string) future * thm
 val all_auto : options -> Proof.context -> thm -> (Phi_Proof_Store.times * string) future * thm
 
@@ -183,6 +184,13 @@ val eval_prf_str_stat : Keyword.keywords -> int -> (unit -> string * Proof.state
    Goal.conclude later peels off; the two have to come in a pair. *)
 val eval_prf_str : Keyword.keywords -> int (*protect n*) -> Phi_Proof_Store.replay_limits
                 -> string -> context_state -> (Phi_Proof_Store.times * string) * context_state
+
+(* A stored record replayed on every subgoal: its text evaluated by eval_prf_str under
+   replay_limits of its times, with a concept cache table of its own (with_concept_cache).
+   NONE on Auto_Fail; anything else is logged at site "store replay" and re-raised.  Reads
+   and writes no store. *)
+val replay_record : context_state -> Phi_Proof_Store.times * Phi_Proof_Store.proof
+                 -> context_state option
 
 end
 
@@ -606,6 +614,20 @@ fun eval_prf_str kws n (limits as {thread_cpu, wall}) prf cs =
               " prf=" ^ String.substring (prf, 0, Int.min (size prf, 40))) exn;
            Exn.reraise exn)
   end
+
+(*replay_record on the n leading subgoals*)
+fun replay_record_on n (ctxt, sequent) (time, prf) =
+  let val kws = Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt))
+      fun replay ctxt' st = #2 (eval_prf_str kws n (Phi_Proof_Store.replay_limits time) prf (ctxt', st))
+   in \<^try>\<open>
+        SOME (Exception_Log.capture
+                {site = "store replay",
+                 record = fn Auto_Fail _ => false | exn => Exception_Log.default_record exn}
+                (fn () => with_concept_cache replay ctxt sequent))
+      catch Auto_Fail _ => NONE\<close>
+  end
+
+fun replay_record (cs as (_, sequent)) = replay_record_on (Thm.nprems_of sequent) cs
 
 
 fun eval_prf_str_stat kws timeout F_None prf stat =
@@ -1441,35 +1463,38 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
 (* Replay a cached Isar method on the i-th subgoal of `st`. *)
 fun replay_mepo_proof kws limits i prf cs = #2 (eval_mepo_proof kws limits i prf cs)
 
+(* The per-subgoal MePo cache, keyed by subgoal i alone: a record that replays on
+   it is the answer and nothing is written (Read_Only); otherwise the search runs
+   and writes its proof. *)
 fun fast_mepo_tac_in timeout ctxt i st =
   if Thm.nprems_of st < i then Seq.empty
   else
     let val max_facts = Config.get ctxt fast_mepo_max_facts
         val lazy_facts = facts_as_mepo_lazy_facts true ctxt
         fun run () = run_mepo_and_render timeout max_facts lazy_facts [] [] ctxt i st
-    in if not (Config.get ctxt Phi_Proof_Store.enable_proof_store) then
-      ((case run () of (st', _, _) => Seq.single st')
+        fun cached () =
+          let val thy = Proof_Context.theory_of ctxt
+              val kws = Keyword.no_major_keywords (Thy_Header.get_keywords thy)
+              val h = Hasher.goal_at i (ctxt, st)
+              fun replay cs (time, prf) =
+                SOME (replay_mepo_proof kws (Phi_Proof_Store.replay_limits time) i prf cs)
+                handle Auto_Fail _ => NONE
+          in case Phi_Proof_Store.lookup_cached_proof
+                    {id = Hasher.hex h, hash = SOME h, access = Phi_Proof_Store.Read_Only}
+                    replay (ctxt, st) of
+               (SOME (_, (_, st')), _) => st'
+             | (NONE, _) =>
+                 let val (st', prf, time) = run ()
+                  in Phi_Proof_Store.update_cached_proof thy
+                       {id = Hasher.hex h, hash = SOME h, rewrites = false}
+                       (Phi_Proof_Store.standard_time time, prf);
+                     st'
+                 end
+          end
+    in Seq.single (if Config.get ctxt Phi_Proof_Store.enable_proof_store then cached ()
+                   else #1 (run ()))
        handle Auto_Fail _ => Seq.empty
-            | Timeout.TIMEOUT _ => Seq.empty)
-    else
-      let
-        val thy = Proof_Context.theory_of ctxt
-        val kws = Keyword.no_major_keywords (Thy_Header.get_keywords thy)
-
-        fun evaluator limits prf cs =
-              SOME (replay_mepo_proof kws limits i prf cs)
-              handle Auto_Fail _ => NONE
-                   | Timeout.TIMEOUT _ => NONE
-
-        fun fallback _ =
-              let val (st', prf_str, time) = run ()
-               in ((time, prf_str), (ctxt, st')) end
-      in
-        ((case Phi_Proof_Store.try_cached_proof_by_hash_at i evaluator fallback (ctxt, st) of
-            (_, (_, st')) => Seq.single st')
-         handle Auto_Fail _ => Seq.empty
-              | Timeout.TIMEOUT _ => Seq.empty)
-      end
+            | Timeout.TIMEOUT _ => Seq.empty
     end
 
 fun fast_mepo_tac timeout ctxt i =
@@ -1844,6 +1869,9 @@ local
 fun store_flag ctxt NONE = Config.get ctxt Phi_Proof_Store.enable_proof_store
   | store_flag _ (SOME b) = b
 
+(*the writes a call makes: none in hasty mode, whose texts are cheats*)
+fun write_flag ctxt opt = store_flag ctxt opt andalso not (Config.get ctxt hasty_mode)
+
 (*A timeout override reaches Sledgehammer through its own parameter string.*)
 fun with_timeout NONE ctxt = ctxt
   | with_timeout (SOME t) ctxt =
@@ -1898,73 +1926,30 @@ fun after futs g =
                                 interrupts = false})
          (fn () => g (joins_norm futs))
 
-(*The lookup shared by auto and all_auto; k = how many leading subgoals the
-  cached text must close (1, or all of them).  SOME on a hit that replays,
-  exactly as eval_prf_str hands it back -- so its time is THIS replay's
-  measurement, not the stored budget; NONE means: search -- and the message
-  announcing that is printed here, where it is known why.
+(*The lookup shared by auto and all_auto, under the call's id and hash; not
+  called when do_read is off.  A call that writes promotes a record that replays
+  by hash under its id, any other only maintains the store.  SOME on a hit: the
+  record's times on this machine's clock with its text, and the state; NONE
+  means search, and the warning announcing that a record failed is printed here.*)
+fun replay_store replay {do_read, do_write, id, hash} cs =
+  if not do_read then NONE
+  else
+    case Phi_Proof_Store.lookup_cached_proof
+           {id = id, hash = SOME hash,
+            access = if do_write then Phi_Proof_Store.Maintain_And_Promote
+                     else Phi_Proof_Store.Maintain}
+           replay cs of
+      (SOME ((time, text), (_, sequent')), _) =>
+        SOME ((Phi_Proof_Store.machine_time time, text), sequent')
+    | (NONE, failed) =>
+        (if null failed then () else warning "A cached proof fails. Re-searching proofs...";
+         NONE)
 
-  Two keys, tried in order, each failing on its own.  An id hit that does not
-  replay is tombstoned at once (invalidate_proof_cache, which prints "outdated")
-  and the lookup falls through to the goal hash.  A hash hit that does replay
-  is recorded under THIS call's id as it stands (promotion is a copy: the
-  stored budget travels with the text); one that does not is forgotten in
-  memory only (invalidate_proof_cache_by_hash: no frame).  The record that
-  just failed under the id is not replayed again under the hash: same text
-  and same time mean the same budget and the same outcome.
-
-  eval_prf_str names the text of every replay that actually happens, so the
-  traces here name only the keys.*)
-fun replay_store k record {do_read, id, hash} (ctxt, sequent) =
-  let
-    val thy = Proof_Context.theory_of ctxt
-    val kws = Keyword.no_major_keywords (Thy_Header.get_keywords thy)
-    val nprem = Thm.nprems_of sequent
-    (*NONE on Auto_Fail, eval_prf_str's whole failure vocabulary.  The
-      comparison spells out what k means; it cannot fail, since eval_prf_str
-      returns only once every exposed subgoal is closed.*)
-    fun replay (time, prf) =
-      \<^try>\<open>
-        let val r as (_, (_, sequent')) =
-              eval_prf_str kws k (Phi_Proof_Store.replay_limits time) prf (ctxt, sequent)
-         in if Thm.nprems_of sequent' <= nprem - k then SOME r
-            else raise Auto_Fail Subgoal_unsolved
-        end
-      catch Auto_Fail _ => NONE\<close>
-    fun miss stale =
-      (if stale then warning "A cached proof fails. Re-searching proofs..."
-       else tracing ("Proof store miss, " ^ id);
-       NONE)
-    (*step 2: the goal hash; `failed` is the record step 1 gave up on, and
-      its presence is what makes the situation stale*)
-    fun by_hash failed =
-      let val stale = is_some failed in
-        case Phi_Proof_Store.get_cached_proof_by_hash thy hash of
-          NONE => miss stale
-        | SOME s =>
-            (tracing ("[store] hash HIT for " ^ Hasher.hex hash);
-             case (if failed = SOME s then NONE else replay s) of
-               SOME r => (record s; SOME r)
-             | NONE => (Phi_Proof_Store.invalidate_proof_cache_by_hash hash thy; miss true))
-      end
-    (*step 1: the proof id*)
-    fun by_id () =
-      case Phi_Proof_Store.get_cached_proof thy id of
-        NONE => (tracing ("[store] MISS for id " ^ quote id); by_hash NONE)
-      | SOME s =>
-          (tracing ("[store] HIT for id " ^ quote id);
-           case replay s of
-             SOME r => SOME r
-           | NONE => (Phi_Proof_Store.invalidate_proof_cache true id thy; by_hash (SOME s)))
-  in if do_read then by_id () else miss false end
-
-(*The write shared by auto and all_auto, the counterpart of replay_store: a
-  proof found by the search, or one promoted from a goal-hash hit, goes into
+(*The write shared by auto and all_auto: a proof found by the search goes into
   the store under this call's two keys.  `time` is already standard-machine
-  time; the contract and the reason are at update_cached_proof.  A search site
-  normalises its measurement; a promotion copies a stored record.*)
+  time; the contract and the reason are at update_cached_proof.*)
 fun record_store {do_write, id, hash} ctxt (time, prf) =
-  if do_write andalso not (Config.get ctxt hasty_mode)
+  if do_write
   then Phi_Proof_Store.update_cached_proof (Proof_Context.theory_of ctxt)
          {id = id, hash = SOME hash, rewrites = false} (time, prf)
   else ()
@@ -1986,7 +1971,7 @@ fun auto_in (opts : options) ctxt0 sequent =
     val hash = Hasher.goal_at 1 (ctxt, sequent)
     val id = case #proof_id opts of SOME s => s | NONE => Hasher.hex hash
     val do_read = store_flag ctxt (#read_store opts)
-    val do_write = store_flag ctxt (#write_store opts)
+    val do_write = write_flag ctxt (#write_store opts)
 
     val record = record_store {do_write = do_write, id = id, hash = hash} ctxt
 
@@ -2009,8 +1994,9 @@ fun auto_in (opts : options) ctxt0 sequent =
                   else Phi_Proof_Store.register_async_task (Future.task_of out) thy
        in (out, sequent') end
   in
-    case replay_store 1 record {do_read = do_read, id = id, hash = hash} (ctxt, sequent) of
-      SOME (r, (_, sequent')) => (Future.value r, sequent')
+    case replay_store (replay_record_on 1)
+           {do_read = do_read, do_write = do_write, id = id, hash = hash} (ctxt, sequent) of
+      SOME (r, sequent') => (Future.value r, sequent')
     | NONE => search ()
   end
 
@@ -2020,14 +2006,13 @@ fun all_auto_in (opts : options) ctxt0 sequent =
   let
     val ctxt = with_timeout (#timeout opts) ctxt0
     val thy = Proof_Context.theory_of ctxt
-    val nprem = Thm.nprems_of sequent
     (* multi-goal entry => key on EVERY subgoal at once.  One call, one key, one
        record: the old code reused the caller's single id for all n subgoals, so
        each write overwrote the previous one. *)
     val hash = Hasher.all_goals (ctxt, sequent)
     val id = case #proof_id opts of SOME s => s | NONE => Hasher.hex hash
     val do_read = store_flag ctxt (#read_store opts)
-    val do_write = store_flag ctxt (#write_store opts)
+    val do_write = write_flag ctxt (#write_store opts)
 
     val record = record_store {do_write = do_write, id = id, hash = hash} ctxt
 
@@ -2052,9 +2037,9 @@ fun all_auto_in (opts : options) ctxt0 sequent =
                   else Phi_Proof_Store.register_async_task (Future.task_of out) thy
        in (out, sequent') end
   in
-    (*k = nprem: the text speaks for every subgoal*)
-    case replay_store nprem record {do_read = do_read, id = id, hash = hash} (ctxt, sequent) of
-      SOME (tp, (_, sequent')) => (Future.value tp, sequent')
+    case replay_store replay_record
+           {do_read = do_read, do_write = do_write, id = id, hash = hash} (ctxt, sequent) of
+      SOME (r, sequent') => (Future.value r, sequent')
     | NONE => search ()
   end
 

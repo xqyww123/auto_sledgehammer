@@ -56,6 +56,26 @@ end;
 
 ML_file ‹library/sledgehammer_solver.ML›
 
+text ‹‹stored_proof› and ‹stored_proof id› replay the proof this theory's store holds for
+  the goal: under the id given, else the hex of the hash of all subgoals, then by that hash.
+  Whatever ‹enable_proof_store› says, it never searches and never writes.  A state with no
+  subgoals, on which Isar runs every named method once, is answered unchanged before any lookup.›
+
+method_setup stored_proof = ‹
+  Scan.lift (Scan.option Parse.name) >> (fn id => fn _ =>
+    Method.CONTEXT_METHOD (fn _ => fn (ctxt, st) =>
+      if Thm.no_prems st then Seq.single (Seq.Result (ctxt, st))
+      else
+        let val hash = Hasher.all_goals (ctxt, st)
+         in case Phi_Proof_Store.lookup_cached_proof
+                   {id = the_default (Hasher.hex hash) id, hash = SOME hash,
+                    access = Phi_Proof_Store.Read_Only}
+                   Phi_Sledgehammer_Solver.replay_record (ctxt, st) of
+              (SOME (_, cs), _) => Seq.single (Seq.Result cs)
+            | (NONE, _) => Seq.empty
+        end))
+› "replay the proof that the proof store holds for the goal"
+
 
 (*
 lemma ‹False›
