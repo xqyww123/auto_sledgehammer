@@ -5,11 +5,19 @@ signature LOOPING_SIMP = sig
   val thms_to_once_simprocs : Proof.context -> thm list -> simproc list
   val add_once_simprocs : thm list -> Proof.context -> Proof.context
 
-  (* Split a list of (name, thm) facts into the looping simp rules, which a
-     proof text installs as once-firing simprocs with the method once_simprocs,
-     and the safe ones: non-equation facts and non-looping equations. *)
-  val split_looping_simps : config -> Proof.context -> (string * thm) list
-                          -> {safe: (string * thm) list, looping: (string * thm) list}
+  (* Split a list of facts into the looping simp rules, which a proof text
+     installs as once-firing simprocs with the method once_simprocs, and the safe
+     ones: non-equation facts and non-looping equations.  An equation whose left
+     side, eta-contracted, is a schematic variable is safe: the simplifier never
+     rewrites with it from left to right. *)
+  val split_looping_simps : config -> Proof.context -> ('a * thm) list
+                          -> {safe: ('a * thm) list, looping: ('a * thm) list}
+
+  (* Whether a simp rule has conditions, and its two sides, the variables of its
+     binders made schematic; NONE for a proposition that is no equation. *)
+  val dest_simp_eq : term -> (bool * term * term) option
+  (* The two sides differ only by a permutation of variables. *)
+  val var_perm : term * term -> bool
 end
 
 structure Looping_Simp : LOOPING_SIMP = struct
@@ -150,8 +158,13 @@ fun add_once_simprocs thms ctxt =
 
 fun split_looping_simps cfg ctxt facts =
   let
+    fun var_lhs prop =
+      (case dest_simp_eq prop of
+        SOME (_, lhs, _) => is_Var (Envir.eta_contract lhs)
+      | NONE => false)
     val (looping, safe) = List.partition (fn (_, th) =>
-        simp_rule_may_loop cfg ctxt (Thm.prop_of th)) facts
+        let val prop = Thm.prop_of th
+        in not (var_lhs prop) andalso simp_rule_may_loop cfg ctxt prop end) facts
   in {safe = safe, looping = looping} end
 
 (* "once_simprocs thms in \<open>m\<close>": m in the context with the once-firing simprocs

@@ -173,6 +173,53 @@ val run_mepo_and_render : Time.time -> int (*max_facts*)
 val replay_mepo_proof : Keyword.keywords -> Phi_Proof_Store.replay_limits -> int -> string
                      -> context_state -> context_state
 
+(* The fastforce branch: two entries of the race.  plain_fastforce runs fastforce with the
+   user's facts.  staged_fastforce adds facts that MePo selects, in attempts: "proof", the
+   proof's named facts that MePo chooses; "theory K", also the first K facts of the kept list,
+   one MePo call on the theory's facts.  A text inserts some facts, gives fastforce the others
+   under their clauses, and makes a given fact that the loop test flags a once-firing simproc
+   (once_simprocs); it runs out of sight on the i-th subgoal, under a limit of thread CPU time
+   and the entry's wall deadline, min (the call's timeout, auto_sledgehammer_fastforce_deadline).
+   An attempt whose text equals an earlier one or the plain one is skipped.  Each entry returns
+   the text that proved the subgoal with the state after it, if any, and its attempts in order.
+   An entry names an anonymous fact as its context prints it: no_term_bindings is the caller's,
+   as for run_mepo_and_render.
+
+   The origin of a fact of a text: the user's added fact; a named fact of the proof that MePo
+   chose; a fact MePo returned for "proof" that is none of the proof's (a fact trigger's);
+   a fact of the kept list.  The last two are selected, the others given.  An attempt ends
+   with a proof, by giving up, at a limit, with an error (its first line), or is skipped
+   (zero times); the times of a proof are those of its evaluation, as a replay measures them. *)
+datatype fastforce_origin = From_User | From_Proof | From_Trigger | From_Theory
+datatype fastforce_end = Proved | Gave_Up | Limit | Error of string | Skipped
+type fastforce_attempt =
+  {name: string, text: string, facts: (string * fastforce_origin) list,
+   ended: fastforce_end, times: Phi_Proof_Store.times}
+val plain_fastforce : Sledgehammer.fact_override -> Proof.context -> int -> thm
+                   -> (string * thm) option * fastforce_attempt list
+val staged_fastforce : Sledgehammer.fact_override -> Proof.context -> int -> thm
+                    -> (string * thm) option * fastforce_attempt list
+
+(* The numbers of the fastforce branch:
+     mepo_max         MePo's maximum on the theory's facts
+     proof_max        MePo's maximum on the proof's facts
+     theory_attempts  "K:L, ...": the theory attempts in order, each with the first K kept facts
+                      and a limit of L s of thread CPU time; "" for none
+     plain_limit, proof_limit   the limits of "plain" and "proof", in seconds of thread CPU time
+     deadline         the cap of an entry's wall deadline, in seconds *)
+val fastforce_mepo_max : int Config.T
+val fastforce_proof_max : int Config.T
+val fastforce_theory_attempts : string Config.T
+val fastforce_plain_limit : real Config.T
+val fastforce_proof_limit : real Config.T
+val fastforce_deadline : real Config.T
+
+(* The kept list of MePo's list `facts` for a text that holds the user's facts `given`: the
+   facts kept, in order, each with its clause ("insert" or a clause of fastforce).
+   Exported for testing. *)
+val fastforce_kept_list : Proof.context -> (string * thm) list -> Sledgehammer_Fact.fact list
+                       -> (string * string) list
+
 val eval_prf_str_stat : Keyword.keywords -> int -> (unit -> string * Proof.state) option
                      -> string -> Proof.state -> string * Proof.state
 
@@ -233,6 +280,15 @@ fun get_sledgehammer_params ctxt =
     |> filter (fn ("mini_use_improved_SH", _) => false
                 | _ => true)
     |> (fn L => sledgehammer_params_fixed @ L)
+
+(*The timeout of a call: the one given, else the parameter "timeout" of the Sledgehammer
+  parameters, else the system option sledgehammer_timeout; NONE where it is 0 or less*)
+fun call_timeout (SOME t) _ = SOME t
+  | call_timeout NONE sledgehammer_params =
+      (case AList.lookup (op =) sledgehammer_params "timeout" of
+        SOME s => Int.fromString s
+      | NONE => SOME (Options.default_int \<^system_option>\<open>sledgehammer_timeout\<close>))
+      |> Option.mapPartial (fn secs => if secs <= 0 then NONE else SOME (Time.fromSeconds secs))
 
 (** Helpers **)
 
@@ -743,14 +799,7 @@ fun sledgehammer_leading_subgoal timeout_opt override hasty stat0 =
       val pptimeout = Config.get ctxt preplay_timeout
       val try_cvc5 = Config.get ctxt SMT_Config.oracle
       val group = Future.new_group (Future.worker_group ())
-      val effective_timeout = case timeout_opt of
-            SOME t => SOME t
-          | NONE => (case AList.lookup (op =) sledgehammer_params "timeout" of
-              SOME s => Option.mapPartial (fn secs =>
-                  if secs <= 0 then NONE else SOME (Time.fromSeconds secs))
-                (Int.fromString s)
-            | NONE => let val secs = Options.default_int \<^system_option>\<open>sledgehammer_timeout\<close>
-                       in if secs <= 0 then NONE else SOME (Time.fromSeconds secs) end)
+      val effective_timeout = call_timeout timeout_opt sledgehammer_params
       val deadline = Option.map (fn t => Time.scale 0.8 t) effective_timeout
 
       (*a candidate counts only if its scoped text closes the subgoal: Goal.finish raises
@@ -1329,6 +1378,69 @@ fun facts_as_mepo_lazy_facts local_only ctxt =
     |> filter_out (fn (_, th) => is_of_class_thm th)  (* drop OFCLASS lemmas *)
   end
 
+(*the user's fact references that evaluate, each with its theorems; OFCLASS lemmas are dropped
+  silently*)
+fun user_fact_refs ctxt refs =
+  map_filter (fn rf => try (rpair rf o Attrib.eval_thms ctxt) [rf]) refs
+  |> filter_out (fn (ths, _) => not (null ths) andalso List.all is_of_class_thm ths)
+
+(*each theorem of the user's references, with a reference to it alone*)
+fun expand_fact_refs origin =
+  let
+    fun nth_iv' i (Facts.FromTo (j,k) :: L) =
+          if i < k-j+1 then SOME [Facts.Single (j+i)]
+          else nth_iv' (i - (k-j+1)) L
+      | nth_iv' i [Facts.From j] = SOME [Facts.Single (j+i)]
+      | nth_iv' i (Facts.Single j :: L) = nth_iv' i (Facts.FromTo (j,j) :: L)
+      | nth_iv' _ _ = NONE
+    (*the selection that names the i-th of the N theorems of a fact reference: none
+      only for the one theorem of a reference without a selection*)
+    fun nth_iv N i iv =
+      case iv
+        of NONE => if N = 1 then NONE else SOME [Facts.Single (i+1)]
+         | SOME ivs => nth_iv' i ivs  (*Facts.select keeps the order written*)
+  in
+    maps (fn (ths, (Facts.Named ((name, pos), iv), atts)) =>
+        let val N = length ths
+        in map_index (fn (i, th) =>
+            (restore_ref' (Facts.Named ((name, pos), nth_iv N i iv), atts), th)
+          ) ths
+        end
+      | ([th], (fact_ref, atts)) => [(restore_ref' (fact_ref, atts), th)]
+      | _ => []) origin
+  end
+
+(* Evaluate a method text of fast_mepo on the i-th subgoal of st, the others kept:
+   its times and the state.  The text acts on subgoal 1 of whatever sequent it
+   sees, so for i > 1 it gets subgoal i alone (Goal.restrict / unrestrict). *)
+fun eval_mepo_proof kws limits i prf (ctxt, st) =
+  if i = 1 then eval_prf_str kws 1 limits prf (ctxt, st)
+  else
+    let val (times, (ctxt', st')) = eval_prf_str kws 1 limits prf (ctxt, Goal.restrict i 1 st)
+    in (times, (ctxt', Goal.unrestrict i st')) end
+
+(*The fastforce branch: documented in the signature*)
+
+datatype fastforce_origin = From_User | From_Proof | From_Trigger | From_Theory
+datatype fastforce_end = Proved | Gave_Up | Limit | Error of string | Skipped
+type fastforce_attempt =
+  {name: string, text: string, facts: (string * fastforce_origin) list,
+   ended: fastforce_end, times: Phi_Proof_Store.times}
+
+val fastforce_mepo_max =
+  Attrib.setup_config_int \<^binding>\<open>auto_sledgehammer_fastforce_mepo_max\<close> (K 128)
+val fastforce_proof_max =
+  Attrib.setup_config_int \<^binding>\<open>auto_sledgehammer_fastforce_proof_max\<close> (K 12)
+val fastforce_theory_attempts =
+  Attrib.setup_config_string \<^binding>\<open>auto_sledgehammer_fastforce_theory_attempts\<close>
+    (K "8:0.5, 32:1.5")
+val fastforce_plain_limit =
+  Attrib.setup_config_real \<^binding>\<open>auto_sledgehammer_fastforce_plain_limit\<close> (K 0.5)
+val fastforce_proof_limit =
+  Attrib.setup_config_real \<^binding>\<open>auto_sledgehammer_fastforce_proof_limit\<close> (K 0.5)
+val fastforce_deadline =
+  Attrib.setup_config_real \<^binding>\<open>auto_sledgehammer_fastforce_deadline\<close> (K 20.0)
+
 local
 
 val mepo_dummy_params = {
@@ -1362,102 +1474,461 @@ fun clause_of true T_SIMP = ("simp", Simplifier.simp_add)
   | clause_of false T_IFF = ("iff del", Clasimp.iff_del)
   | clause_of false _ = ("del", Classical.rule_del)
 
-fun fact_clause add (name, th) = clause_of add (infer_type_of_rule name th)
+(*The name by which infer_type_of_rule tells the kind of a fact: the full name of its name hint,
+  which keeps the dot of ".intros" or ".simps" and is its rule's for an instance that a fact
+  trigger makes; else the reference that the text writes*)
+fun rule_name name th = if Thm.has_name_hint th then #1 (Thm.get_name_hint th) else name
 
-(* Render the cached Isar method string from MePo's selection.
-   to_insert / to_add are (name_string, thm) pairs. The name strings produced
-   by `facts_as_mepo_lazy_facts`'s `get_name ()` are already valid Isar
-   fact references in all three shapes it can produce:
-     - "name"           — singleton bundle, quoted where it needs quotes
-     - "name(N)"        — j-th member of an N-member bundle (valid Isar selector)
-     - "\<open>...\<close>" — cartouche-by-content for anonymous facts
-   and the cartouche content is pre-stripped of YXML markup by
-   `hackish_string_of_term` inside `Sledgehammer_Fact.cartouche_thm`. So we
-   can splice the name strings directly into the generated method text.
-   The looping rules are once-firing simprocs for fastforce, by the method
-   once_simprocs around it. *)
-fun render_fast_mepo_proof to_insert to_add del_pairs looping =
+fun fact_clause add (name, th) = clause_of add (infer_type_of_rule (rule_name name th) th)
+
+
+(** configs **)
+
+fun bad_config config value = error ("Bad value of " ^ Config.name_of config ^ ": " ^ quote value)
+
+(*the theory attempts: the number of kept facts and the limit of each*)
+fun theory_attempts ctxt =
   let
-    val ithm = if null to_insert then ""
-               else "insert " ^ space_implode " " (map fst to_insert) ^ ", "
-    fun once m = if null looping then m
-                 else "Auto_Sledgehammer.once_simprocs " ^ space_implode " " (map fst looping) ^
-                      " in " ^ cartouche m
-    fun clauses add pairs =
-      AList.group (op =) (map (fn pair => (#1 (fact_clause add pair), #1 pair)) pairs)
+    val text = Config.get ctxt fastforce_theory_attempts
+    fun attempt s =
+      (case map Symbol.trim_blanks (space_explode ":" s) of
+        [k, l] =>
+          (case (Int.fromString k, Real.fromString l) of
+            (SOME k, SOME l) => (k, seconds l)
+          | _ => bad_config fastforce_theory_attempts text)
+      | _ => bad_config fastforce_theory_attempts text)
+  in map attempt (filter_out (fn s => Symbol.trim_blanks s = "") (space_explode "," text)) end
+
+
+(** roles **)
+
+(*by insert; as a once-firing simproc (once_simprocs); under the clause of its kind*)
+datatype role = Inserted | Once | Clause of type_of_rule
+
+fun role_text Inserted = "insert"
+  | role_text Once = "once"
+  | role_text (Clause t) = #1 (clause_of true t)
+
+(*The role of a fact, given or selected (a fact that the user deletes has its deleting clause):
+  inserted where it mentions a variable fixed in the proof or may conclude False; intro where its
+  status is Inductive; else by infer_type_of_rule*)
+fun fact_role ctxt =
+  let val inserted = should_be_inserted ctxt in
+    fn (name, status, th) =>
+      if inserted (Thm.prop_of th) then Inserted
+      else if status = SOME ATP_Problem_Generate.Inductive then Clause T_INTRO
+      else Clause (infer_type_of_rule (rule_name name th) th)
+  end
+
+fun simp_or_iff t = member (op =) [T_SIMP, T_UNKNOWN, T_IFF] t
+
+(*the loop test tests inserted, simp and iff facts; the cycle test simp and iff facts*)
+fun loop_tested Inserted = true
+  | loop_tested (Clause t) = simp_or_iff t
+  | loop_tested Once = false
+
+fun cycle_tested (Clause t) = simp_or_iff t
+  | cycle_tested _ = false
+
+(*the loop test on every fact, local or not, conditional or not*)
+val loop_config : Looping_Simp.config =
+  {only_check_local = false, ignore_cond = false, local_ignore_cond = false,
+   schematize_local_frees = false}
+
+(*Whether the clause of the role can apply its attribute to the fact.  An attribute raises THM
+  (e.g. Simpdata.mk_eq's RS Eq_TrueI on an OFCLASS conclusion), TERM, SIMPLIFIER (a cong rule
+  whose head is a variable) or ERROR (an ill-formed intro rule), and one unusable fact must not
+  take the whole text down*)
+fun usable ctxt (Clause t) th =
+      can (Thm.apply_attribute (#2 (clause_of true t)) th)
+        (Context.Proof (Context_Position.set_visible false ctxt))
+  | usable _ _ _ = true
+
+(*a fact of a text: the reference that the text writes, the theorem, its origin and role*)
+type text_fact = {name: string, thm: thm, origin: fastforce_origin, role: role}
+
+fun fires_once ({name, thm, origin, ...}: text_fact) =
+  {name = name, thm = thm, origin = origin, role = Once} : text_fact
+
+
+(** what the context has: one table per call **)
+
+type context_table = {simps: unit Termtab.table, decls: Bires.kind list Termtab.table}
+
+val norm_prop = Term_Subst.zero_var_indexes o Thm.prop_of
+
+fun context_table ctxt : context_table =
+  {simps =
+    Termtab.make_set (map (norm_prop o #2) (Raw_Simplifier.dest_simps (Simplifier.simpset_of ctxt))),
+   decls =
+    Termtab.make_list (map (fn (th, {kind, ...}) => (norm_prop th, kind))
+      (Classical.dest_decls ctxt (K true)))}
+
+fun has_kind ({decls, ...}: context_table) kinds th =
+  exists (member (op =) kinds) (Termtab.lookup_list decls (norm_prop th))
+
+(*simp and iff: every rule that mk_rrules makes of the fact is a rule of the simp set; the
+  classical roles: the claset has it in that kind*)
+fun context_has ctxt (table as {simps, ...}: context_table) role th =
+  (case role of
+    Clause T_INTRO => has_kind table [Bires.intro_bang_kind, Bires.intro_kind] th
+  | Clause T_ELIM => has_kind table [Bires.elim_bang_kind, Bires.elim_kind] th
+  | Clause T_DEST => has_kind table [Bires.dest_bang_kind, Bires.dest_kind] th
+  | Clause t =>
+      simp_or_iff t andalso
+        (case try (Raw_Simplifier.mk_rrules ctxt) th of
+          SOME (rrules as _ :: _) =>
+            forall (fn {thm, ...}: Raw_Simplifier.rrule => Termtab.defined simps (norm_prop thm))
+              rrules
+        | _ => false)
+  | _ => false)
+
+
+(** shapes **)
+
+(*whether the left side if an equation, else the conclusion, eta-contracted as the simplifier
+  reads a left side, is headed by a variable (schematic, or bound by the fact)*)
+fun var_headed prop =
+  (case Looping_Simp.dest_simp_eq prop of
+    SOME (_, lhs, _) => lhs
+  | NONE =>
+      (case Logic.strip_assums_concl prop of
+        \<^Const_>\<open>Trueprop for X\<close> => X
+      | t => t))
+  |> Envir.eta_contract |> Term.head_of |> (fn t => is_Var t orelse is_Bound t)
+
+(*a simp or iff fact as a node of the cycle test: its two sides, eta-contracted; none for a fact
+  that is no equation, a permutative one, or one whose left side is a variable*)
+fun cycle_sides th =
+  (case Looping_Simp.dest_simp_eq (Thm.prop_of th) of
+    SOME (_, l, r) =>
+      let val (l, r) = apply2 Envir.eta_contract (l, r)
+      in if is_Var l orelse Looping_Simp.var_perm (l, r) then NONE else SOME (l, r) end
+  | NONE => NONE)
+
+(*the graph with node n for the sides, and its edges: from A to B where the left side of B
+  matches inside the right side of A; conditions are ignored, as in the loop test*)
+fun add_cycle_node thy sides (n, graph) =
+  let
+    fun edge ((_, ra), (lb, _)) =
+      PLPR_Pattern.matches_subterm_of thy []
+        (Logic.incr_indexes ([], maxidx_of_term ra + 1) lb) ra
+    val others = Int_Graph.keys graph
+  in
+    (n + 1,
+     graph
+     |> Int_Graph.new_node (n, sides)
+     |> fold (fn m => edge (sides, Int_Graph.get_node graph m) ? Int_Graph.add_edge (n, m)) others
+     |> fold (fn m => edge (Int_Graph.get_node graph m, sides) ? Int_Graph.add_edge (m, n)) others)
+  end
+
+fun on_cycle graph n =
+  member (op =) (Int_Graph.all_succs graph (Int_Graph.immediate_succs graph n)) n
+
+
+(** the facts of a text **)
+
+(*the user's added and deleted facts, each theorem with a reference to it alone*)
+type user_facts = {add: (string * thm) list, del: (string * thm) list}
+
+(*The given facts of a text: of the facts that MePo chose, those that the user neither adds nor
+  deletes, then the user's added facts; those whose clause cannot apply left out.  The loop test
+  comes after the role: a flagged inserted, simp or iff fact fires once*)
+fun given_facts ctxt ({add, del}: user_facts) proof =
+  let
+    val role_of = fact_role ctxt
+    val users = map #2 (add @ del)
+    val facts =
+      (proof |> map_filter (fn ((name, (_, status)), th) =>
+          if member Thm.eq_thm_prop users th then NONE
+          else SOME ({name = name, thm = th, origin = From_Proof,
+                      role = role_of (name, SOME status, th)} : text_fact))) @
+      map (fn (name, th) =>
+          {name = name, thm = th, origin = From_User, role = role_of (name, NONE, th)} : text_fact)
+        add
+    val looping =
+      map #2 (#looping (Looping_Simp.split_looping_simps loop_config ctxt
+        (map (fn f => ((), #thm f)) (filter (loop_tested o #role) facts))))
+  in
+    facts |> map_filter (fn f as {thm, role, ...} =>
+      if member Thm.eq_thm_prop looping thm then SOME (fires_once f)
+      else if usable ctxt role thm then SOME f else NONE)
+  end
+
+(*The kept list: MePo's facts in order, each statement once, at most max, without a fact
+  - whose statement is in the text, or that the user deletes;
+  - named by a cartouche;
+  - that the context has in its role;
+  - whose left side, or conclusion, is headed by a variable, unless its role is elim;
+  - whose clause cannot apply its attribute;
+  - inserted, simp or iff, that the loop test flags;
+  - simp or iff, on a cycle among the facts of the text and those kept before: the cycle test, last.
+  text: the facts of the text that the kept facts join; deleted: the user's deleted facts*)
+fun kept_list ctxt {table, text: text_fact list, deleted, origin, max}
+    (facts: Sledgehammer_Fact.fact list) =
+  let
+    val thy = Proof_Context.theory_of ctxt
+    val role_of = fact_role ctxt
+    (*with the user's deleted facts: the override does not reach a fact trigger's candidates*)
+    val in_text = map #thm text @ deleted
+    fun flagged th =
+      not (null (#looping (Looping_Simp.split_looping_simps loop_config ctxt [((), th)])))
+    (*the role of a fact that the filters before the cycle test keep*)
+    fun screen (kept: text_fact list) ((name, (_, status)), th) =
+      let val role = role_of (name, SOME status, th) in
+        if member Thm.eq_thm_prop (map #thm kept) th orelse
+          member Thm.eq_thm_prop in_text th orelse
+          String.isPrefix "\<open>" name orelse
+          context_has ctxt (Lazy.force table) role th orelse
+          role <> Clause T_ELIM andalso var_headed (Thm.prop_of th) orelse
+          not (usable ctxt role th) orelse
+          loop_tested role andalso flagged th
+        then NONE
+        else SOME role
+      end
+    fun node_of ({thm, role, ...}: text_fact) =
+      if cycle_tested role then cycle_sides thm else NONE
+    fun add_node f graph =
+      (case node_of f of SOME sides => add_cycle_node thy sides graph | NONE => graph)
+    fun keep _ _ kept [] = rev kept
+      | keep count graph kept (fact :: facts) =
+          if count >= max then rev kept
+          else
+            (case screen kept fact of
+              NONE => keep count graph kept facts
+            | SOME role =>
+                let
+                  val ((name, _), th) = fact
+                  val f = {name = name, thm = th, origin = origin, role = role} : text_fact
+                in
+                  (case node_of f of
+                    NONE => keep (count + 1) graph (f :: kept) facts
+                  | SOME sides =>
+                      let val graph' as (n, g) = add_cycle_node thy sides graph in
+                        if on_cycle g (n - 1) then keep count graph kept facts
+                        else keep (count + 1) graph' (f :: kept) facts
+                      end)
+                end)
+  in keep 0 (fold add_node text (0, Int_Graph.empty)) [] facts end
+
+(*with free variables for the parameters of the subgoal, as Sledgehammer does: a fact trigger
+  needs the types of the terms that it finds*)
+fun goal_terms ctxt i st =
+  let val (_, hyp_ts, concl_t) = ATP_Util.strip_subgoal st i ctxt in (hyp_ts, concl_t) end
+
+fun mepo ctxt max (hyp_ts, concl_t) pool =
+  Sledgehammer_MePo.mepo_suggested_facts ctxt mepo_dummy_params max NONE hyp_ts concl_t pool
+
+(*The facts of "proof": MePo's max of the proof's facts `pool`, called on an empty pool too, so
+  that fact triggers run, else the pool's first max; those of the pool are given, the others
+  selected*)
+fun proof_facts ctxt {table, user: user_facts} max goal pool =
+  let
+    val chosen =
+      (case mepo ctxt max goal pool of
+        [] => map Sledgehammer_Fact.fact_of_lazy_fact (take max pool)
+      | facts => facts)
+    val (of_pool, others) =
+      List.partition (fn (_, th) => exists (fn (_, th') => Thm.eq_thm_prop (th, th')) pool) chosen
+    val given = given_facts ctxt user of_pool
+  in
+    given @
+      kept_list ctxt {table = table, text = given, deleted = map #2 (#del user),
+        origin = From_Trigger, max = length others} others
+  end
+
+(*the kept list of one MePo call on the theory's facts, at most max; text: the facts of "proof"*)
+fun theory_facts ctxt {table, user: user_facts, refs, max} goal text =
+  let
+    val (hyp_ts, concl_t) = goal
+    val pool = Sledgehammer_Fact.nearly_all_facts_of_context ctxt false refs [] hyp_ts concl_t
+  in
+    kept_list ctxt
+      {table = table, text = text, deleted = map #2 (#del user), origin = From_Theory, max = max}
+      (mepo ctxt (Config.get ctxt fastforce_mepo_max) goal pool)
+  end
+
+(*The text of an attempt: the inserted facts, then fastforce with the others under their
+  clauses and the user's deleted facts under their deleting ones, inside once_simprocs for those
+  that fire once.  The names are valid fact references as they stand ("name", "name(N)", or a
+  cartouche by content stripped of markup, as facts_as_mepo_lazy_facts and Sledgehammer's pool
+  write them), so they are spliced in*)
+fun render_fastforce ctxt (facts: text_fact list) deleted =
+  let
+    val quiet = Context.Proof (Context_Position.set_visible false ctxt)
+    fun names role = map #name (filter (fn f => #role f = role) facts)
+    val inserted = names Inserted
+    val once = names Once
+    val added =
+      map_filter (fn {name, role = Clause t, ...} => SOME (#1 (clause_of true t), name) | _ => NONE)
+        facts
+    val deleting =
+      deleted
+      |> filter (fn pair => can (Thm.apply_attribute (#2 (fact_clause false pair)) (#2 pair)) quiet)
+      |> map (fn pair => (#1 (fact_clause false pair), #1 pair))
+    fun clauses pairs =
+      AList.group (op =) pairs
       |> map (fn (label, names) => " " ^ label ^ ": " ^ space_implode " " names)
       |> implode
+    val ithm = if null inserted then "" else "insert " ^ space_implode " " inserted ^ ", "
+    fun once_in m =
+      if null once then m
+      else "Auto_Sledgehammer.once_simprocs " ^ space_implode " " once ^ " in " ^ cartouche m
   in
-    "(" ^ ithm ^ once ("fastforce del: disjCI insertCI intro: disjCI insertCI" ^
-      clauses true to_add ^ clauses false del_pairs) ^ ")"
+    "(" ^ ithm ^ once_in ("fastforce del: disjCI insertCI intro: disjCI insertCI" ^
+      clauses added ^ clauses deleting) ^ ")"
   end
+
+
+(** attempts **)
+
+(*the user's facts of the override as the text names them, and the override of the theory's
+  pool, with the references that evaluate*)
+fun entry_facts ctxt ({add, del, only}: Sledgehammer.fact_override) =
+  let val (add, del) = apply2 (user_fact_refs ctxt) (add, del) in
+    {user = {add = expand_fact_refs add, del = expand_fact_refs del},
+     refs = {add = map #2 add, del = map #2 del, only = only} : Sledgehammer.fact_override}
+  end
+
+(*the wall deadline of an entry, min (the call's timeout, the config's cap), from now*)
+fun entry_deadline ctxt =
+  let
+    val cap = seconds (Config.get ctxt fastforce_deadline)
+    val timeout =
+      (case call_timeout NONE (get_sledgehammer_params ctxt) of
+        SOME t => if t < cap then t else cap
+      | NONE => cap)
+  in Timeout.end_time timeout end
+
+(*the time left before the deadline, nominal: Timeout.apply and Thread_CPU.apply scale it*)
+fun time_left deadline =
+  let val now = Time.now () in
+    if now >= deadline then Time.zeroTime
+    else Time.scale (1.0 / Real.max (Timeout.scale (), 0.001)) (deadline - now)
+  end
+
+(*out of sight: a trial is no use of the facts that it names; the text of a proof counts as a
+  use of them all when it is verified or replayed*)
+fun trial kws limits i text (ctxt, st) =
+  eval_mepo_proof kws limits i text (Context_Position.set_visible false ctxt, st)
+
+(*one attempt: how it ended, its times, and the state after a proof*)
+fun attempt ctxt kws limits i st text =
+  let
+    val (times, result) =
+      Phi_Proof_Store.timing (Exn.result (fn () => trial kws limits i text (ctxt, st))) ()
+    fun first_line msg =
+      (case split_lines (XML.content_of (YXML.parse_body msg)) of l :: _ => l | [] => "")
+  in
+    (case result of
+      Exn.Res ((times', _), (_, st')) => (Proved, times', SOME st')
+    | Exn.Exn (Auto_Fail Timeout) => (Limit, times, NONE)
+    | Exn.Exn (Auto_Fail (Unknown msg)) => (Error (first_line msg), times, NONE)
+    | Exn.Exn (Auto_Fail _) => (Gave_Up, times, NONE)
+    | Exn.Exn exn => Exn.reraise exn)
+  end
+
+(*an attempt to make: its name, its limit and its facts*)
+type plan = {name: string, limit: Time.time, facts: unit -> text_fact list}
+
+fun plan name limit facts = {name = name, limit = limit, facts = facts} : plan
+
+(*The attempts in order, until one proves the subgoal or the deadline is reached; seen: the texts
+  that run in another entry.  A selection that the deadline stops ends the entry*)
+fun run_attempts ctxt deadline i st deleted seen (plans: plan list) =
+  let
+    val kws = Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt))
+    fun run [] log = (NONE, rev log)
+      | run ({name, limit, facts} :: plans) (log: fastforce_attempt list) =
+          if Timeout.ignored (time_left deadline) then (NONE, rev log)
+          else
+            (case (SOME (facts ()) handle Timeout.TIMEOUT _ => NONE) of
+              NONE => (NONE, rev log)
+            | SOME fs =>
+                let
+                  val text = render_fastforce ctxt fs deleted
+                  fun record (ended, times) =
+                    {name = name, text = text, facts = map (fn f => (#name f, #origin f)) fs,
+                     ended = ended, times = times} : fastforce_attempt
+                in
+                  if member (op =) (seen @ map #text log) text
+                  then run plans (record (Skipped, Phi_Proof_Store.zero_times) :: log)
+                  else
+                    (case attempt ctxt kws {thread_cpu = limit, wall = SOME (time_left deadline)}
+                        i st text of
+                      (ended, times, SOME st') =>
+                        (SOME (text, st'), rev (record (ended, times) :: log))
+                    | (ended, times, NONE) => run plans (record (ended, times) :: log))
+                end)
+  in run plans [] end
 
 in
 
-(* Evaluate a method text of fast_mepo on the i-th subgoal of st, the others kept:
-   its times and the state.  The text acts on subgoal 1 of whatever sequent it
-   sees, so for i > 1 it gets subgoal i alone (Goal.restrict / unrestrict). *)
-fun eval_mepo_proof kws limits i prf (ctxt, st) =
-  if i = 1 then eval_prf_str kws 1 limits prf (ctxt, st)
-  else
-    let val (times, (ctxt', st')) = eval_prf_str kws 1 limits prf (ctxt, Goal.restrict i 1 st)
-    in (times, (ctxt', Goal.unrestrict i st')) end
+fun plain_fastforce override ctxt i st =
+  let
+    val deadline = entry_deadline ctxt
+    val {user, ...} = entry_facts ctxt override
+  in
+    run_attempts ctxt deadline i st (#del user) []
+      [plan "plain" (seconds (Config.get ctxt fastforce_plain_limit))
+        (K (given_facts ctxt user []))]
+  end
 
-(* Run MePo + fastforce on the i-th subgoal. The run is the rendered text itself,
-   evaluated as a replay evaluates it, so a replay does what the run did. On success
-   returns the proved sequent, the text, and the times of evaluating it, as a replay
-   measures them (NOT including MePo selection, which a replay does not re-run). The
-   times are measured with the table of the concept cache of the call where there is
-   one, which may already hold what the other branches found. On failure raises
-   Auto_Fail.
+fun staged_fastforce override ctxt i st =
+  let
+    val deadline = entry_deadline ctxt
+    fun within f = Timeout.apply (time_left deadline) f ()
+    val {user, refs} = entry_facts ctxt override
+    val goal = goal_terms ctxt i st
+    val table = Lazy.lazy (fn () => context_table ctxt)
+    val attempts = theory_attempts ctxt
+    val proof = Lazy.lazy (fn () => within (fn () =>
+      proof_facts ctxt {table = table, user = user} (Config.get ctxt fastforce_proof_max) goal
+        (facts_as_mepo_lazy_facts true ctxt)))
+    (*built once, when the first theory attempt is made*)
+    val theory = Lazy.lazy (fn () => within (fn () =>
+      theory_facts ctxt
+        {table = table, user = user, refs = refs, max = fold (Integer.max o #1) attempts 0}
+        goal (Lazy.force proof)))
+    val plans =
+      plan "proof" (seconds (Config.get ctxt fastforce_proof_limit)) (fn () => Lazy.force proof) ::
+      map (fn (k, limit) =>
+          plan ("theory " ^ string_of_int k) limit
+            (fn () => Lazy.force proof @ take k (Lazy.force theory)))
+        attempts
+    (*the plain text runs in the other entry*)
+    val seen = [render_fastforce ctxt (given_facts ctxt user []) (#del user)]
+  in run_attempts ctxt deadline i st (#del user) seen plans end
+
+fun fastforce_kept_list ctxt given facts =
+  kept_list ctxt
+    {table = Lazy.lazy (fn () => context_table ctxt),
+     text = given_facts ctxt {add = given, del = []} [], deleted = [], origin = From_Theory,
+     max = length facts}
+    facts
+  |> map (fn {name, role, ...} => (name, role_text role))
+
+(* MePo + fastforce on the i-th subgoal under a wall limit, every fact that MePo returns given,
+   in roles as staged_fastforce gives them.  The run is the text itself, evaluated as a replay
+   evaluates it, so a replay does what the run did.  On success returns the proved sequent, the
+   text, and the times of evaluating it, as a replay measures them (NOT including MePo
+   selection, which a replay does not re-run).  The times are measured with the table of the
+   concept cache of the call where there is one, which may already hold what the other
+   branches found.  On failure raises Auto_Fail.
    lazy_facts: pool for MePo selection; may be empty, and MePo still runs (fact triggers may add facts).
    extra_pairs: user-provided (name, thm) pairs always included.
    del_pairs: user-provided del facts; MePo's suggestions among them are dropped. *)
 fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt i st =
   let
-    val mepo_pairs =
-      let
-        (*As in Sledgehammer: triggers need the types of the subgoal's parameters.*)
-        val (_, hyp_ts, concl_t) = ATP_Util.strip_subgoal st i ctxt
-        val selected = Sledgehammer_MePo.mepo_suggested_facts
-                         ctxt mepo_dummy_params max_facts NONE hyp_ts concl_t lazy_facts
-        val selected = if null selected
-                       then map Sledgehammer_Fact.fact_of_lazy_fact lazy_facts
-                       else selected
-      in map (fn ((name, _), th) => (name, th)) selected end
-
-    fun among pairs th = exists (fn (_, th') => Thm.eq_thm_prop (th, th')) pairs
-    val all_pairs =
-      filter_out (fn (_, th) => among extra_pairs th orelse among del_pairs th) mepo_pairs @
-      extra_pairs
-
-    val {safe = safe_pairs, looping = looping_pairs} =
-      Looping_Simp.split_looping_simps
-        {only_check_local = false, ignore_cond = false, local_ignore_cond = false,
-         schematize_local_frees = false}
-        ctxt all_pairs
-    val sbi = should_be_inserted ctxt
-    val (to_insert, to_add) =
-      fold_rev (fn (name, th) => fn (ins, add) =>
-        if sbi (Thm.prop_of th)
-        then ((name, th) :: ins, add)
-        else (ins, (name, th) :: add)
-      ) safe_pairs ([], [])
-
-    (* A fact whose clause cannot apply its attribute is left out of the text, not
-       fatal: an attribute raises THM (e.g. Simpdata.mk_eq's RS Eq_TrueI on an
-       OFCLASS conclusion), TERM, SIMPLIFIER (a cong rule whose head is a variable)
-       or ERROR (an ill-formed intro rule), and one unusable fact must not take the
-       whole fastforce branch down. *)
-    val quiet = Context.Proof (Context_Position.set_visible false ctxt)
-    fun usable add =
-      filter (fn pair => can (Thm.apply_attribute (#2 (fact_clause add pair)) (#2 pair)) quiet)
-
-    val prf = render_fast_mepo_proof to_insert (usable true to_add) (usable false del_pairs)
-                looping_pairs
+    val chosen =
+      (case mepo ctxt max_facts (goal_terms ctxt i st) lazy_facts of
+        [] => map Sledgehammer_Fact.fact_of_lazy_fact lazy_facts
+      | facts => facts)
+    val facts = given_facts ctxt {add = extra_pairs, del = del_pairs} chosen
+    val prf = render_fastforce ctxt facts del_pairs
     val kws = Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt))
     val ((time, _), (_, st')) =
-      eval_mepo_proof kws {thread_cpu = Time.zeroTime, wall = SOME timeout} i prf (ctxt, st)
+      trial kws {thread_cpu = Time.zeroTime, wall = SOME timeout} i prf (ctxt, st)
   in (st', prf, time) end
 
 (* Replay a cached Isar method on the i-th subgoal of `st`. *)
@@ -1508,13 +1979,8 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
 
       val failed_subgoal = Unsynchronized.ref (NONE : term option)
 
-      val pass_thms  = filter (can (Attrib.eval_thms ctxt) o single)
-      val pass_thms' = map_filter (fn th => try (rpair th o Attrib.eval_thms ctxt) [th])
-      (* silently discard user-supplied OFCLASS lemmas at this entry point *)
-      val drop_of_class =
-        filter_out (fn (ths, _) => not (null ths) andalso List.all is_of_class_thm ths)
-      val origin_add = drop_of_class (pass_thms' (#add override0))
-      val origin_del = drop_of_class (pass_thms' (#del override0))
+      val origin_add = user_fact_refs ctxt (#add override0)
+      val origin_del = user_fact_refs ctxt (#del override0)
 
       val sbi = should_be_inserted ctxt
       val (ithms, sthms, OA) = fold_rev (fn (th', th) => fn (I,S,OA) =>
@@ -1683,31 +2149,6 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
       fun bare_hammer () =
           hammer (K NONE) raw_override ("-", stat)
 
-      fun expand_fact_refs origin =
-        let
-          fun nth_iv' i (Facts.FromTo (j,k) :: L) =
-                if i < k-j+1 then SOME [Facts.Single (j+i)]
-                else nth_iv' (i - (k-j+1)) L
-            | nth_iv' i [Facts.From j] = SOME [Facts.Single (j+i)]
-            | nth_iv' i (Facts.Single j :: L) = nth_iv' i (Facts.FromTo (j,j) :: L)
-            | nth_iv' _ _ = NONE
-          (*the selection that names the i-th of the N theorems of a fact reference: none
-            only for the one theorem of a reference without a selection*)
-          fun nth_iv N i iv =
-            case iv
-              of NONE => if N = 1 then NONE else SOME [Facts.Single (i+1)]
-               | SOME ivs => nth_iv' i ivs  (*Facts.select keeps the order written*)
-        in
-          maps (fn (ths, (Facts.Named ((name, pos), iv), atts)) =>
-              let val N = length ths
-              in map_index (fn (i, th) =>
-                  (restore_ref' (Facts.Named ((name, pos), nth_iv N i iv), atts), th)
-                ) ths
-              end
-            | ([th], (fact_ref, atts)) => [(restore_ref' (fact_ref, atts), th)]
-            | _ => []) origin
-        end
-
       (*The initial state has just one goal. A reduction may leave zero or
         several; only the successful proof of each condition goes on record.*)
       fun prove_initial plain solve =
@@ -1719,32 +2160,21 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
               val parts = prove_parts (apfst scoped o solve) (Thm.nprems_of st) ([text], st)
             in finish_parts parts end)
 
-      fun fastforce () =
-        let
-          val ctxt = Proof.context_of stat
-          val user_add = expand_fact_refs origin_add
-          val user_del = expand_fact_refs origin_del
+      (*subgoal 1 of st by the entries in order, on the context of the other branches*)
+      fun fastforce entries st =
+        (case get_first (fn entry => #1 (entry override0 (Proof.context_of stat) 1 st)) entries of
+          SOME result => result
+        | NONE => raise Auto_Fail Application_Fails)
 
-          val local_lazy = facts_as_mepo_lazy_facts true ctxt
-          val all_lazy = Lazy.lazy (fn () => facts_as_mepo_lazy_facts false ctxt)
+      (*An entry of the race: `entry` on the goal as it stands.  The conditions that a reduction
+        leaves are proved by `conditions` in order, in one entry of the race alone: an entry that
+        proves a condition does not end the other's work on it*)
+      fun fastforce_entry entry conditions () =
+        prove_initial (fn () => fastforce [entry] (#goal (Proof.goal stat))) (fastforce conditions)
 
-          fun solve st =
-            let
-              fun stage timeout max_mf lazy_facts =
-                let val (st', prf_str, _) =
-                      run_mepo_and_render (Time.fromSeconds timeout)
-                        max_mf lazy_facts user_add user_del ctxt 1 st
-                in SOME (prf_str, st') end
-                handle Auto_Fail _ => NONE | Timeout.TIMEOUT _ => NONE
-            in
-              (case get_first (fn run => run ())
-                  [fn () => stage 6 0 [], fn () => stage 10 12 local_lazy,
-                   fn () => stage 15 24 (Lazy.force all_lazy),
-                   fn () => stage 15 50 (Lazy.force all_lazy)] of
-                SOME result => result
-              | NONE => raise Auto_Fail Application_Fails)
-            end
-        in prove_initial (fn () => solve (#goal (Proof.goal stat))) solve end
+      val fastforce_entries =
+        [fastforce_entry plain_fastforce [],
+         fastforce_entry staged_fastforce [plain_fastforce, staged_fastforce]]
 
       fun smt () =
         let
@@ -1795,14 +2225,13 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
              | Exn.Exn e => Exn.reraise e)
 
       val prf = if improved
-        then Par_List.get_some run_branch [
-            ground,
-            hammer',
-            bare_hammer,
-            fastforce,
-            simp,
-            smt
-          ]
+        then Par_List.get_some run_branch (
+            [ground,
+             hammer',
+             bare_hammer] @
+            fastforce_entries @
+            [simp,
+             smt])
         else run_branch bare_hammer
 
    in case prf

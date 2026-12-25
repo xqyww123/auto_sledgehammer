@@ -268,4 +268,313 @@ proof -
   oops
 
 
+section \<open>Tests of the fastforce branch\<close>
+
+text \<open>Every attempt log is printed; every text that proves replays under the store's limits.\<close>
+
+ML \<open>
+structure FF_Test =
+struct
+
+structure S = Phi_Sledgehammer_Solver
+
+fun goal ctxt s = Goal.init (Thm.cterm_of ctxt (Syntax.read_prop ctxt s))
+
+fun override add del =
+  {add = map (fn name => (Facts.named name, [])) add,
+   del = map (fn name => (Facts.named name, [])) del, only = false} : Sledgehammer.fact_override
+val no_override = override [] []
+
+(*a fact as MePo returns it, "name" or "name(i)"*)
+fun fact ctxt name =
+  ((name, (ATP_Problem_Generate.Global, ATP_Problem_Generate.General)),
+    (case space_explode "(" name of
+      [n, i] => nth (Proof_Context.get_thms ctxt n) (the (Int.fromString i) - 1)
+    | _ => Proof_Context.get_thm ctxt name)) : Sledgehammer_Fact.fact
+
+fun string_of_end S.Proved = "proof"
+  | string_of_end S.Gave_Up = "gave up"
+  | string_of_end S.Limit = "limit"
+  | string_of_end (S.Error s) = "error: " ^ s
+  | string_of_end S.Skipped = "skipped"
+
+fun show log =
+  List.app (fn {name, text, facts, ended, times} : S.fastforce_attempt =>
+    writeln ("[ff] " ^ name ^ ": " ^ string_of_end ended ^ ", " ^
+      Phi_Proof_Store.string_of_times times ^ ", " ^ string_of_int (length facts) ^ " facts: " ^
+      text)) log
+
+fun ran log = filter (fn {ended, ...} : S.fastforce_attempt => ended <> S.Skipped) log
+fun in_text name ({facts, ...}: S.fastforce_attempt) = exists (fn (n, _) => n = name) facts
+fun count origin ({facts, ...}: S.fastforce_attempt) =
+  length (filter (fn (_, o') => o' = origin) facts)
+fun attempt name log = the (find_first (fn a : S.fastforce_attempt => #name a = name) log)
+
+(*a text replays under the store's limits for the times it took*)
+fun replays ctxt st (text, times) =
+  ignore (S.replay_mepo_proof
+    (Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt)))
+    (Phi_Proof_Store.replay_limits (Phi_Proof_Store.standard_time times)) 1 text (ctxt, st))
+
+(*an entry on the leading subgoal of st: its result, its attempts and its wall time; a text
+  that proves replays*)
+fun run entry ctxt override st =
+  let
+    val t0 = Time.now ()
+    val (result, log) = entry override ctxt 1 st
+    val wall = Time.now () - t0
+    val _ = show log
+    val _ = writeln ("[ff] wall " ^ Time.toString wall)
+    val _ =
+      (case (result, find_first (fn {ended, ...} : S.fastforce_attempt => ended = S.Proved) log) of
+        (SOME (text, _), SOME {times, ...}) => replays ctxt st (text, times)
+      | (NONE, NONE) => ()
+      | _ => error "a result without a proving attempt")
+  in (result, log, wall) end
+
+val staged = run S.staged_fastforce
+val plain = run S.plain_fastforce
+
+(*whether a wall time is within a deadline of s seconds, as Timeout.end_time scales it, and 1 s*)
+fun within_deadline s wall = wall <= Timeout.scale_time (Time.fromSeconds s) + Time.fromSeconds 1
+
+fun kept ctxt given names = S.fastforce_kept_list ctxt given (map (fact ctxt) names)
+
+end
+\<close>
+
+
+subsection \<open>A fact that the context has in its role is in no text; a statement stands once\<close>
+
+text \<open>MePo selects \<open>ff_fun.simps(2)\<close> and \<open>ff_fun_again\<close> for the goal below; it does not
+  select \<open>ff_fun.simps(1)\<close> for a goal on \<open>ff_fun (Suc (Suc 0))\<close>.\<close>
+
+fun ff_fun :: "nat \<Rightarrow> nat" where
+  "ff_fun 0 = 1" | "ff_fun (Suc n) = 2 * ff_fun n"
+
+lemmas ff_fun_again = ff_fun.simps(2)
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val (_, log, _) =
+    FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt "ff_fun (Suc n) = 2 * ff_fun n");
+  val names = maps (map #1 o #facts) (FF_Test.ran log);
+  val _ = \<^assert> (not (exists (String.isPrefix "ff_fun.simps") names));
+  val _ = \<^assert> (not (member (op =) names "ff_fun_again"));
+\<close>
+
+ML_val \<open>
+  val ctxt = Simplifier.del_simps @{thms ff_fun.simps} \<^context>;
+  val (result, log, _) =
+    FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt "ff_fun (Suc n) = 2 * ff_fun n");
+  val _ = \<^assert> (is_some result);
+  val ran = FF_Test.ran log;
+  val _ = \<^assert> (exists (fn a =>
+    FF_Test.in_text "ff_fun.simps(2)" a orelse FF_Test.in_text "ff_fun_again" a) ran);
+  val _ = \<^assert> (not (exists (fn a =>
+    FF_Test.in_text "ff_fun.simps(2)" a andalso FF_Test.in_text "ff_fun_again" a) ran));
+  (*the kept list directly*)
+  val _ = \<^assert>
+    (length (FF_Test.kept ctxt [] ["ff_fun.simps(2)", "ff_fun_again"]) = 1);
+\<close>
+
+consts ff_P :: "nat \<Rightarrow> bool" ff_Q :: "nat \<Rightarrow> bool"
+axiomatization where ffI [intro]: "ff_P x \<Longrightarrow> ff_Q x"
+
+ML_val \<open>\<^assert> (null (FF_Test.kept \<^context> [] ["ffI"]))\<close>
+
+ML_val \<open>\<^assert> (FF_Test.kept (\<^context> delrules @{thms ffI}) [] ["ffI"] = [("ffI", "intro")])\<close>
+
+
+subsection \<open>Induction and case rules, and variables at the head\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val kept =
+    FF_Test.kept ctxt []
+      ["nat_less_induct", "nat.exhaust", "ext", "add_left_imp_eq", "linorder_neqE_nat"];
+  val _ = writeln (commas (map (fn (n, c) => n ^ " " ^ c) kept));
+  val _ = \<^assert> (kept = [("linorder_neqE_nat", "elim")]);
+  val (_, _, wall) =
+    FF_Test.staged ctxt FF_Test.no_override
+      (FF_Test.goal ctxt "(n::nat) < m \<Longrightarrow> m < n + 2 \<Longrightarrow> m = Suc n");
+  val _ = \<^assert> (FF_Test.within_deadline 20 wall);
+\<close>
+
+
+subsection \<open>Roles by the name hint\<close>
+
+inductive ff_ev :: "nat \<Rightarrow> bool" where
+  "ff_ev 0" | "ff_ev n \<Longrightarrow> ff_ev (Suc (Suc n))"
+
+definition ff_d :: nat where "ff_d = 5"
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val kept = FF_Test.kept ctxt [] ["ff_ev.intros(2)", "ff_d_def"];
+  val _ = \<^assert> (kept = [("ff_ev.intros(2)", "intro"), ("ff_d_def", "iff")]);
+  val (_, prf, _) =
+    Phi_Sledgehammer_Solver.run_mepo_and_render (Time.fromSeconds 10) 0 []
+      [("ff_ev.intros(1)", @{thm ff_ev.intros(1)}), ("ff_ev.intros(2)", @{thm ff_ev.intros(2)})]
+      [] ctxt 1 (FF_Test.goal ctxt "ff_ev (Suc (Suc 0))");
+  val _ = \<^assert> (String.isSubstring "intro: ff_ev.intros(1) ff_ev.intros(2)" prf);
+\<close>
+
+
+subsection \<open>The loop test after the role, and its guard\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val (_, prf, _) =
+    Phi_Sledgehammer_Solver.run_mepo_and_render (Time.fromSeconds 10) 0 []
+      [("Collect_cong", @{thm Collect_cong})] [] ctxt 1
+      (FF_Test.goal ctxt "{x. x = (1::nat)} = {x. 1 = x}");
+  val _ = writeln prf;
+  val _ = \<^assert> (not (String.isSubstring "once_simprocs" prf));
+  val _ = \<^assert> (String.isSubstring "cong: Collect_cong" prf);
+  (*a selected equation whose right side holds an instance of its left*)
+  val _ = \<^assert> (null (FF_Test.kept ctxt [] ["loop_ax"]));
+\<close>
+
+lemma
+  fixes f g h :: "nat \<Rightarrow> nat"
+  assumes inj: "\<And>x y. f x = f y \<Longrightarrow> x = y" and fab: "f a = f b"
+    and unfold: "\<And>n. f n = g (f (h n))" and fin: "g (f (h a)) = c"
+  shows "a = b" "f a = c"
+proof -
+  ML_val \<open>
+    val ctxt = \<^context>;
+    (*the text of "proof", which has the facts of the proof*)
+    fun run goal =
+      #text (FF_Test.attempt "proof"
+        (#2 (FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt goal))));
+    val prf1 = run "a = b";
+    val prf2 = run "f a = c";
+    (*inj is inserted: its left side is a variable, which the loop test does not test*)
+    val _ = \<^assert> (String.isPrefix "(insert " prf1 andalso String.isSubstring "inj" prf1);
+    (*unfold fires once and is not inserted*)
+    val _ = \<^assert> (String.isSubstring "once_simprocs unfold" prf2);
+    val _ = \<^assert> (not (String.isSubstring "insert unfold" prf2) andalso
+      not (String.isSubstring " unfold," prf2));
+    (*two texts of the stored form replay, one with insert, one with once_simprocs*)
+    val kws = Keyword.no_major_keywords (Thy_Header.get_keywords \<^theory>);
+    val limits = {thread_cpu = Time.fromSeconds 5, wall = SOME (Time.fromSeconds 30)};
+    val _ =
+      Phi_Sledgehammer_Solver.replay_mepo_proof kws limits 1
+        "(insert fin, fastforce del: disjCI insertCI intro: disjCI insertCI)"
+        (ctxt, FF_Test.goal ctxt "g (f (h a)) = c");
+    val _ =
+      Phi_Sledgehammer_Solver.replay_mepo_proof kws limits 1
+        "(Auto_Sledgehammer.once_simprocs unfold in \<open>fastforce del: disjCI insertCI intro: disjCI insertCI simp: fin\<close>)"
+        (ctxt, FF_Test.goal ctxt "f a = c");
+  \<close>
+  oops
+
+
+subsection \<open>The proof's facts and the theory's\<close>
+
+lemma
+  fixes c :: "nat \<Rightarrow> nat"
+  assumes h: "c 1 = 1" "c 2 = 2" "c 3 = 3" "c 4 = 4" "c 5 = 5" "c 6 = 6" "c 7 = 7" "c 8 = 8"
+    "c 9 = 9" "c 10 = 10" "c 11 = 11" "c 12 = 12" "c 13 = 13" "c 14 = 14" "c 15 = 15"
+    "c 16 = 16" "c 17 = 17" "c 18 = 18" "c 19 = 19" "c 20 = 20"
+  shows "c 0 + c 21 = 7"
+proof -
+  ML_val \<open>
+    val ctxt = \<^context>;
+    val (_, log, _) =
+      FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt "c 0 + c 21 = 7");
+    val proof = FF_Test.attempt "proof" log;
+    val theory = FF_Test.attempt "theory 8" log;
+    val n = FF_Test.count Phi_Sledgehammer_Solver.From_Proof proof;
+    val _ = \<^assert> (0 < n andalso n <= 12);
+    val _ = \<^assert> (FF_Test.count Phi_Sledgehammer_Solver.From_Proof theory = n);
+    val _ = \<^assert> (FF_Test.count Phi_Sledgehammer_Solver.From_Theory theory = 8);
+  \<close>
+  oops
+
+consts ff_lp :: "nat \<Rightarrow> nat"
+
+locale ff_loc =
+  fixes ff_k :: nat
+  assumes ff_k_eq: "ff_lp ff_k = 7"
+
+lemma (in ff_loc) "ff_lp ff_k + 1 = 8"
+proof -
+  ML_val \<open>
+    val ctxt = \<^context>;
+    val (result, log, _) =
+      FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt "ff_lp ff_k + 1 = 8");
+    val _ = \<^assert> (is_some result);
+    val _ = \<^assert> (exists (fn a =>
+      exists (fn (n, o') => String.isSuffix "ff_k_eq" n andalso
+        o' = Phi_Sledgehammer_Solver.From_Theory) (#facts a)) (FF_Test.ran log));
+  \<close>
+  oops
+
+
+subsection \<open>No text twice; the deadline; a goal that shares no constant\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val st = FF_Test.goal ctxt "\<forall>x::nat. \<exists>y. x + y = 2 * y + 1";
+  val (_, plain_log, _) = FF_Test.plain ctxt FF_Test.no_override st;
+  val (result, log, _) = FF_Test.staged ctxt FF_Test.no_override st;
+  val _ = \<^assert> (is_none result);
+  val texts = map #text (FF_Test.ran log);
+  val _ = \<^assert> (#ended (FF_Test.attempt "proof" log) = Phi_Sledgehammer_Solver.Skipped);
+  val _ = \<^assert> (not (has_duplicates (op =) texts));
+  val _ = \<^assert> (not (member (op =) texts (#text (hd plain_log))));
+\<close>
+
+text \<open>A search that does not end: every attempt runs to its limit.\<close>
+
+lemma
+  assumes trans: "\<forall>x y z. R x y \<longrightarrow> R y z \<longrightarrow> R x z" and ab: "R a b"
+  shows "R c (d::nat)"
+proof -
+  ML_val \<open>
+    val ctxt = \<^context>;
+    val st = FF_Test.goal ctxt "R c (d::nat)";
+    val (_, _, wall) = FF_Test.staged ctxt FF_Test.no_override st;
+    val _ = \<^assert> (not (FF_Test.within_deadline 1 wall) andalso FF_Test.within_deadline 20 wall);
+    (*a call timeout of 1 s*)
+    val ctxt1 = Config.put Phi_Sledgehammer_Solver.sledgehammer_params "timeout = 1" ctxt;
+    val (_, _, wall1) = FF_Test.staged ctxt1 FF_Test.no_override st;
+    val _ = \<^assert> (FF_Test.within_deadline 1 wall1);
+    (*a cap of 1 s*)
+    val ctxt_cap = Config.put Phi_Sledgehammer_Solver.fastforce_deadline 1.0 ctxt;
+    val (_, _, wall_cap) = FF_Test.staged ctxt_cap FF_Test.no_override st;
+    val _ = \<^assert> (FF_Test.within_deadline 1 wall_cap);
+  \<close>
+  oops
+
+text \<open>MePo counts the theory of a fact as one of its constants, so a goal of this theory shares
+  that with every fact of it; the goal is stated in a theory of its own.\<close>
+
+ML_val \<open>
+  val thy =
+    Theory.begin_theory ("FF_Lonely", Position.none) [\<^theory>]
+    |> Sign.add_consts [(Binding.name "ff_lonely", \<^typ>\<open>bool\<close>, NoSyn)];
+  val ctxt = Proof_Context.init_global thy;
+  val (_, log, _) = FF_Test.staged ctxt FF_Test.no_override (FF_Test.goal ctxt "ff_lonely");
+  val _ = \<^assert> (forall (fn a => FF_Test.count Phi_Sledgehammer_Solver.From_Theory a = 0) log);
+\<close>
+
+
+subsection \<open>The user's deleted fact is in no text\<close>
+
+axiomatization ff_h :: "nat \<Rightarrow> nat" where ff_h_eq: "ff_h x = x + 3"
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val st = FF_Test.goal ctxt "ff_h 1 = 4";
+  val (_, log, _) = FF_Test.staged ctxt (FF_Test.override [] ["ff_h_eq"]) st;
+  val _ = \<^assert> (not (exists (FF_Test.in_text "ff_h_eq") log));
+  (*not deleted, it is in a text*)
+  val (_, log, _) = FF_Test.staged ctxt FF_Test.no_override st;
+  val _ = \<^assert> (exists (FF_Test.in_text "ff_h_eq") log);
+\<close>
+
+
 end
