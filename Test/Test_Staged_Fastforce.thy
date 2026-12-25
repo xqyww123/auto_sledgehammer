@@ -264,6 +264,8 @@ proof -
       Phi_Sledgehammer_Solver.run_mepo_and_render (Time.fromSeconds 10) 8 pool [] [] ctxt 1
         (Goal.init @{cprop "once_f once_a = 7"});
     val _ = \<^assert> (String.isSubstring "\"h h\"" prf);
+    (*the pool's facts are given: the text keeps today's form*)
+    val _ = \<^assert> (not (String.isPrefix "(Auto_Sledgehammer.not_visible" prf));
   \<close>
   oops
 
@@ -490,6 +492,9 @@ proof -
     val _ = \<^assert> (0 < n andalso n <= 12);
     val _ = \<^assert> (FF_Test.count Phi_Sledgehammer_Solver.From_Proof theory = n);
     val _ = \<^assert> (FF_Test.count Phi_Sledgehammer_Solver.From_Theory theory = 8);
+    (*"proof" keeps its form; a text that names a theory fact stands in not_visible*)
+    val not_visible = String.isPrefix "(Auto_Sledgehammer.not_visible";
+    val _ = \<^assert> (not (not_visible (#text proof)) andalso not_visible (#text theory));
   \<close>
   oops
 
@@ -574,6 +579,118 @@ ML_val \<open>
   (*not deleted, it is in a text*)
   val (_, log, _) = FF_Test.staged ctxt FF_Test.no_override st;
   val _ = \<^assert> (exists (FF_Test.in_text "ff_h_eq") log);
+\<close>
+
+
+section \<open>Test: the method \<open>not_visible\<close>\<close>
+
+text \<open>The attribute \<open>nv_probe k\<close> notes the key \<open>k\<close> where it is applied in a visible context.
+  Each test has a key of its own: the blocks of a theory may run at the same time.\<close>
+
+ML \<open>
+structure NV_Probe =
+struct
+
+val in_sight = Synchronized.var "nv_probe" ([]: string list)
+
+fun note key = Synchronized.change in_sight (insert (op =) key)
+fun reset key = Synchronized.change in_sight (remove (op =) key)
+fun seen key = member (op =) (Synchronized.value in_sight) key
+
+end
+\<close>
+
+attribute_setup nv_probe =
+  \<open>Scan.lift Args.name >> (fn key => Thm.rule_attribute [] (fn context => fn th =>
+    (if Context_Position.is_visible_generic context then NV_Probe.note key else (); th)))\<close>
+  "notes the key where it is applied in sight"
+
+axiomatization nv_Q :: "nat \<Rightarrow> bool" and nv_f :: "nat \<Rightarrow> nat" and nv_c :: nat where
+  nv_a: "nv_Q nv_c" and nv_b: "nv_f x = x"
+
+text \<open>In theory text: the facts of the text inside the method are not evaluated in sight; the
+  same text without it, and a method after it in a sequence, are.\<close>
+
+lemma nv_hidden: "nv_Q (nv_f nv_c)"
+  by (Auto_Sledgehammer.not_visible
+    \<open>insert nv_a[nv_probe hidden], fastforce simp: nv_b[nv_probe hidden]\<close>)
+
+lemma nv_shown: "nv_Q (nv_f nv_c)"
+  by (insert nv_a[nv_probe shown], fastforce simp: nv_b[nv_probe shown])
+
+lemma nv_after: "nv_Q (nv_f nv_c)"
+  by (Auto_Sledgehammer.not_visible \<open>insert nv_a\<close>, simp add: nv_b[nv_probe after])
+
+ML_val \<open>
+  (*the proofs above may still run in futures*)
+  val _ = Thm.consolidate @{thms nv_hidden nv_shown nv_after};
+  val seen = map NV_Probe.seen ["hidden", "shown", "after"];
+  val _ = writeln ("hidden, shown, after: " ^ commas (map Bool.toString seen));
+  val _ = \<^assert> (seen = [false, true, true]);
+\<close>
+
+text \<open>Through \<open>replay_mepo_proof\<close>: the same, and the context handed back is visible.\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val kws = Keyword.no_major_keywords (Thy_Header.get_keywords \<^theory>);
+  val limits = {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 30)};
+  fun replay text =
+    Phi_Sledgehammer_Solver.replay_mepo_proof kws limits 1 text
+      (ctxt, Goal.init \<^cprop>\<open>nv_Q (nv_f nv_c)\<close>);
+  val (ctxt', _) =
+    replay ("(Auto_Sledgehammer.not_visible \<open>insert nv_a[nv_probe replay_hidden], " ^
+      "fastforce simp: nv_b[nv_probe replay_hidden]\<close>)");
+  val _ =
+    replay "(insert nv_a[nv_probe replay_shown], fastforce simp: nv_b[nv_probe replay_shown])";
+  val values =
+    (NV_Probe.seen "replay_hidden", NV_Probe.seen "replay_shown",
+     Context_Position.is_visible ctxt');
+  val _ = writeln ("hidden, shown, context handed back visible: " ^ \<^make_string> values);
+  val _ = \<^assert> (values = (false, true, true));
+\<close>
+
+text \<open>The facts given to the method reach the text inside: \<open>assumption\<close> proves the goal with the
+  one fact, and not without it.\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val kws = Keyword.no_major_keywords (Thy_Header.get_keywords \<^theory>);
+  val text =
+    Parse.read_embedded ctxt kws (Method.parser 0)
+      (Input.string "Auto_Sledgehammer.not_visible \<open>assumption\<close>")
+    |> fst |> Method.check_text ctxt;
+  fun proves facts =
+    Method.evaluate_runtime text ctxt facts (ctxt, Goal.init \<^cprop>\<open>nv_Q nv_c\<close>)
+    |> Seq.filter_results |> Seq.pull |> is_some;
+  val values = (proves @{thms nv_a}, proves []);
+  val _ = writeln ("with the fact, without: " ^ \<^make_string> values);
+  val _ = \<^assert> (values = (true, false));
+\<close>
+
+text \<open>With \<open>once_simprocs\<close> inside.\<close>
+
+lemma "once_f once_a = 7"
+  by (Auto_Sledgehammer.not_visible
+    \<open>Auto_Sledgehammer.once_simprocs once_loop in \<open>fastforce simp: once_fin\<close>\<close>)
+
+
+subsection \<open>A plain text keeps its form: the user's added fact is evaluated in sight at a replay\<close>
+
+ML_val \<open>
+  val ctxt = \<^context>;
+  val st = FF_Test.goal ctxt "nv_Q (nv_f nv_c)";
+  val add =
+    Parse.read_embedded ctxt (Thy_Header.get_keywords' ctxt) Parse.thms1
+      (Input.string "nv_a nv_b[nv_probe plain]");
+  val (_, log, _) = FF_Test.plain ctxt {add = add, del = [], only = false} st;
+  val {text, times, ...} = FF_Test.attempt "plain" log;
+  (*the search evaluates the user's facts in sight, and FF_Test.plain replays the text*)
+  val _ = NV_Probe.reset "plain";
+  val _ = FF_Test.replays ctxt st (text, times);
+  val values = (String.isPrefix "(Auto_Sledgehammer.not_visible" text, NV_Probe.seen "plain");
+  val _ = writeln ("stands in not_visible, evaluated in sight: " ^ \<^make_string> values);
+  val _ = \<^assert> (values = (false, true));
 \<close>
 
 

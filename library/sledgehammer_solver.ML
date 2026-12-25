@@ -187,9 +187,11 @@ val replay_mepo_proof : Keyword.keywords -> Phi_Proof_Store.replay_limits -> int
 
    The origin of a fact of a text: the user's added fact; a named fact of the proof that MePo
    chose; a fact MePo returned for "proof" that is none of the proof's (a fact trigger's);
-   a fact of the kept list.  The last two are selected, the others given.  An attempt ends
-   with a proof, by giving up, at a limit, with an error (its first line), or is skipped
-   (zero times); the times of a proof are those of its evaluation, as a replay measures them. *)
+   a fact of the kept list.  The last two are selected, the others given.  A text that names a
+   selected fact stands in the method not_visible, which evaluates it out of sight wherever it
+   runs: its facts were selected, not found needed.  An attempt ends with a proof, by giving
+   up, at a limit, with an error (its first line), or is skipped (zero times); the times of a
+   proof are those of its evaluation, as a replay measures them. *)
 datatype fastforce_origin = From_User | From_Proof | From_Trigger | From_Theory
 datatype fastforce_end = Proved | Gave_Up | Limit | Error of string | Skipped
 type fastforce_attempt =
@@ -1719,6 +1721,10 @@ fun goal_terms ctxt i st =
 fun mepo ctxt max (hyp_ts, concl_t) pool =
   Sledgehammer_MePo.mepo_suggested_facts ctxt mepo_dummy_params max NONE hyp_ts concl_t pool
 
+(*whether MePo took a fact from its pool: it returns such a fact with the pool's name*)
+fun in_pool pool (name, th) =
+  exists (fn ((name', _), th') => Thm.eq_thm_prop (th, th') andalso name' () = name) pool
+
 (*The facts of "proof": MePo's max of the proof's facts `pool`, called on an empty pool too, so
   that fact triggers run, else the pool's first max; those of the pool are given, the others
   selected*)
@@ -1728,8 +1734,7 @@ fun proof_facts ctxt {table, user: user_facts} max goal pool =
       (case mepo ctxt max goal pool of
         [] => map Sledgehammer_Fact.fact_of_lazy_fact (take max pool)
       | facts => facts)
-    val (of_pool, others) =
-      List.partition (fn (_, th) => exists (fn (_, th') => Thm.eq_thm_prop (th, th')) pool) chosen
+    val (of_pool, others) = List.partition (fn ((name, _), th) => in_pool pool (name, th)) chosen
     val given = given_facts ctxt user of_pool
   in
     given @
@@ -1750,9 +1755,10 @@ fun theory_facts ctxt {table, user: user_facts, refs, max} goal text =
 
 (*The text of an attempt: the inserted facts, then fastforce with the others under their
   clauses and the user's deleted facts under their deleting ones, inside once_simprocs for those
-  that fire once.  The names are valid fact references as they stand ("name", "name(N)", or a
-  cartouche by content stripped of markup, as facts_as_mepo_lazy_facts and Sledgehammer's pool
-  write them), so they are spliced in*)
+  that fire once; all of it inside not_visible if a fact is selected, so that the text evaluates
+  its facts out of sight wherever it runs.  The names are valid fact references as they stand
+  ("name", "name(N)", or a cartouche by content stripped of markup, as facts_as_mepo_lazy_facts
+  and Sledgehammer's pool write them), so they are spliced in*)
 fun render_fastforce ctxt (facts: text_fact list) deleted =
   let
     val quiet = Context.Proof (Context_Position.set_visible false ctxt)
@@ -1774,9 +1780,13 @@ fun render_fastforce ctxt (facts: text_fact list) deleted =
     fun once_in m =
       if null once then m
       else "Auto_Sledgehammer.once_simprocs " ^ space_implode " " once ^ " in " ^ cartouche m
+    val body =
+      ithm ^ once_in ("fastforce del: disjCI insertCI intro: disjCI insertCI" ^
+        clauses added ^ clauses deleting)
   in
-    "(" ^ ithm ^ once_in ("fastforce del: disjCI insertCI intro: disjCI insertCI" ^
-      clauses added ^ clauses deleting) ^ ")"
+    if exists (fn {origin, ...} => member (op =) [From_Trigger, From_Theory] origin) facts
+    then "(Auto_Sledgehammer.not_visible " ^ cartouche body ^ ")"
+    else "(" ^ body ^ ")"
   end
 
 
@@ -1807,8 +1817,7 @@ fun time_left deadline =
     else Time.scale (1.0 / Real.max (Timeout.scale (), 0.001)) (deadline - now)
   end
 
-(*out of sight: a trial is no use of the facts that it names; the text of a proof counts as a
-  use of them all when it is verified or replayed*)
+(*out of sight: a trial is no use of the facts that it names*)
 fun trial kws limits i text (ctxt, st) =
   eval_mepo_proof kws limits i text (Context_Position.set_visible false ctxt, st)
 
@@ -1915,7 +1924,8 @@ fun fastforce_kept_list ctxt given facts =
    selection, which a replay does not re-run).  The times are measured with the table of the
    concept cache of the call where there is one, which may already hold what the other
    branches found.  On failure raises Auto_Fail.
-   lazy_facts: pool for MePo selection; may be empty, and MePo still runs (fact triggers may add facts).
+   lazy_facts: pool for MePo selection; may be empty, and MePo still runs (fact triggers may add
+     facts, which are From_Trigger, as in "proof").
    extra_pairs: user-provided (name, thm) pairs always included.
    del_pairs: user-provided del facts; MePo's suggestions among them are dropped. *)
 fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt i st =
@@ -1924,7 +1934,12 @@ fun run_mepo_and_render timeout max_facts lazy_facts extra_pairs del_pairs ctxt 
       (case mepo ctxt max_facts (goal_terms ctxt i st) lazy_facts of
         [] => map Sledgehammer_Fact.fact_of_lazy_fact lazy_facts
       | facts => facts)
-    val facts = given_facts ctxt {add = extra_pairs, del = del_pairs} chosen
+    val facts =
+      given_facts ctxt {add = extra_pairs, del = del_pairs} chosen
+      |> map (fn f as {name, thm, origin = From_Proof, role} =>
+            if in_pool lazy_facts (name, thm) then f
+            else {name = name, thm = thm, origin = From_Trigger, role = role} : text_fact
+          | f => f)
     val prf = render_fastforce ctxt facts del_pairs
     val kws = Keyword.no_major_keywords (Thy_Header.get_keywords (Proof_Context.theory_of ctxt))
     val ((time, _), (_, st')) =
@@ -2560,6 +2575,17 @@ Method.setup \<^binding>\<open>fast_mepo\<close>
       let val timeout = Time.fromSeconds (case timeout_opt of SOME n => n | NONE => 10)
       in SIMPLE_METHOD' o fast_mepo_tac timeout end))
   "fastforce + smt with MePo-guided fact selection from local context"
+#>
+(* "not_visible \<open>m\<close>": the method text m, read and run in a context that is not
+   visible (Context_Position).  The facts of the goal pass through and the context of the proof
+   state stays, as with once_simprocs.  m runs in the hidden context because the facts after
+   insert are evaluated again at the run, where m is read a second time, as under
+   once_simprocs *)
+Method.setup \<^binding>\<open>not_visible\<close>
+  (Scan.depend (fn context =>
+      Scan.succeed (Context_Position.set_visible_generic false context, ())) |--
+    Method.text_closure >> Method.evaluate_runtime)
+  "a method text read and run in a context that is not visible"
 )
 
 end

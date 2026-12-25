@@ -69,7 +69,28 @@ ML_val \<open>
       (goal "gP 2 \<Longrightarrow> gP (Suc 2)");
   val _ = writeln prf;
   val _ = \<^assert> (String.isSubstring "intro: g_intro[of 2]" prf);
+  (*a fact that MePo returns and that is not of its pool is a fact trigger's, a selected fact*)
+  val _ = \<^assert> (String.isPrefix "(Auto_Sledgehammer.not_visible" prf);
 \<close>
+
+text \<open>A trigger's fact whose statement is that of a fact of the pool is still a trigger's: it
+  does not have the pool's name.  The triggers' other facts are deleted, so only it can make the
+  text stand in \<open>not_visible\<close>.\<close>
+
+lemma "g 5 = 6"
+proof -
+  note h = g_eq2
+  ML_val \<open>
+    val ctxt = \<^context>;
+    val (_, prf, _) =
+      Phi_Sledgehammer_Solver.run_mepo_and_render (Time.fromSeconds 10) 8
+        (Phi_Sledgehammer_Solver.facts_as_mepo_lazy_facts true ctxt) []
+        [("g_eq", @{thm g_eq}), ("g_intro[of 2]", @{thm g_intro[of 2]})] ctxt 1
+        (Goal.init \<^cprop>\<open>g 5 = 6\<close>);
+    val _ = \<^assert> (String.isSubstring "g_eq2[ff_probe]" prf andalso
+      String.isPrefix "(Auto_Sledgehammer.not_visible" prf);
+  \<close>
+  oops
 
 ML_val \<open>
   structure S = Phi_Sledgehammer_Solver;
@@ -80,6 +101,9 @@ ML_val \<open>
   fun show log =
     List.app (fn {name, text, ...} : S.fastforce_attempt => writeln ("[ff] " ^ name ^ ": " ^ text))
       log;
+  fun replay text st =
+    S.replay_mepo_proof (Keyword.no_major_keywords (Thy_Header.get_keywords \<^theory>))
+      {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 30)} 1 text (\<^context>, st);
   val log1 = log Sledgehammer_Fact.no_fact_override ctxt;
   val _ = show log1;
   (*the kept-apart candidate reaches a theory text*)
@@ -89,11 +113,7 @@ ML_val \<open>
   val _ = \<^assert> (forall (fn a => #ended a <> S.Proved) log1);
   val _ = \<^assert> (not (! ff_probe_in_sight));
   (*a replay is in sight: it evaluates the fact*)
-  val _ =
-    Phi_Sledgehammer_Solver.replay_mepo_proof
-      (Keyword.no_major_keywords (Thy_Header.get_keywords \<^theory>))
-      {thread_cpu = Time.zeroTime, wall = SOME (Time.fromSeconds 30)} 1
-      "(simp add: g_eq2[ff_probe])" (\<^context>, Goal.init \<^cprop>\<open>g 5 = 6\<close>);
+  val _ = replay "(simp add: g_eq2[ff_probe])" (Goal.init \<^cprop>\<open>g 5 = 6\<close>);
   val _ = \<^assert> (! ff_probe_in_sight);
   (*with option 0, no text has it*)
   val log0 =
@@ -104,6 +124,27 @@ ML_val \<open>
   val logd = log {add = [], del = [(Facts.named "g_eq2", [])], only = false} ctxt;
   val _ = show logd;
   val _ = \<^assert> (not (exists (in_text "g_eq2[ff_probe]") logd));
+  (*a goal that the triggers' facts prove: the text stands in not_visible, so neither the attempt
+    nor a replay in sight evaluates the fact in sight; the same text without the method does*)
+  val st6 = Goal.init \<^cprop>\<open>g 5 = 6\<close>;
+  val _ = ff_probe_in_sight := false;
+  val (result, log6) = S.staged_fastforce Sledgehammer_Fact.no_fact_override ctxt 1 st6;
+  val _ = show log6;
+  val text = #1 (the result);
+  val proving = the (find_first (fn a => #ended a = S.Proved) log6);
+  val _ = \<^assert> (in_text "g_eq2[ff_probe]" proving andalso
+    String.isPrefix "(Auto_Sledgehammer.not_visible" text);
+  val after_attempt = ! ff_probe_in_sight;
+  val _ = replay text st6;
+  val after_replay = ! ff_probe_in_sight;
+  val _ = ff_probe_in_sight := false;
+  val method = "(Auto_Sledgehammer.not_visible \<open>";
+  val without = "(" ^ unsuffix "\<close>)" (unprefix method text) ^ ")";
+  val _ = replay without st6;
+  val values = (after_attempt, after_replay, ! ff_probe_in_sight);
+  val _ =
+    writeln ("after the attempt, after a replay, without the method: " ^ \<^make_string> values);
+  val _ = \<^assert> (values = (false, false, true));
 \<close>
 
 end
