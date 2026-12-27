@@ -2021,16 +2021,6 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
       val stat = Proof.theorem NONE (K I) [[(goal_term, [])]] ctxt
                  |> Proof.refine_primitive Pre_Simproc.pre_simproc_on_concl
 
-      fun eval_prf_strs_stat [] _ = raise Auto_Fail Application_Fails
-        | eval_prf_strs_stat [prf] stat = eval_prf_str_stat kws 30 NONE prf stat
-        | eval_prf_strs_stat prfs stat =
-            case Par_List.get_some (fn prf =>
-                    SOME (eval_prf_str_stat kws 30 NONE prf stat)
-                    handle Auto_Fail _ => NONE
-                 ) prfs
-              of SOME ret => ret
-               | NONE => raise Auto_Fail Application_Fails
-
       fun goal_of s = #goal (Proof.raw_goal s)
       fun concept_goal s =
         Auto_Sledgehammer_Concept_Hooks.is_concept_goal (Proof.context_of s)
@@ -2188,8 +2178,8 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
         prove_initial (fn () => fastforce [entry] (#goal (Proof.goal stat))) (fastforce conditions)
 
       val fastforce_entries =
-        [fastforce_entry plain_fastforce [],
-         fastforce_entry staged_fastforce [plain_fastforce, staged_fastforce]]
+        [("plain_fastforce", fastforce_entry plain_fastforce []),
+         ("staged_fastforce", fastforce_entry staged_fastforce [plain_fastforce, staged_fastforce])]
 
       fun smt () =
         let
@@ -2223,31 +2213,36 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
 
       (* The ONLY place the normaliser is installed: the exits of the search
          branches.  Anything that escapes a branch becomes engine vocabulary
-         here, so a stray TIMEOUT / THM / TERM makes us try the next branch
-         instead of blowing past every caller.  An Internal_Failure is a bug and
-         goes straight up with its payload -- swallowing it would leave the user
-         staring at "could not prove the goal" for, say, a typo in
-         auto_sledgehammer_params. *)
+         here instead of blowing past every caller.  Only a stray TIMEOUT or a
+         verdict that the branch failed makes us try the next branch; anything
+         else, a stray THM or TERM too, is an Internal_Failure: a bug, which ends
+         the race as a proof does and goes straight up with its payload --
+         swallowing it would leave the user staring at "could not prove the goal"
+         for, say, a typo in auto_sledgehammer_params. *)
       fun run_branch F =
         case Exn.capture_body F of
-          Exn.Res r => SOME r
+          Exn.Res r => SOME (Exn.Res r)
         | Exn.Exn exn =>
             (case Exn.capture_body (fn () => normalise exn) of
                Exn.Res _ => NONE                       (*unreachable: normalise always raises*)
-             | Exn.Exn (Auto_Fail (Internal_Failure msg)) =>
-                 raise Auto_Fail (Internal_Failure msg)
+             | Exn.Exn (bug as Auto_Fail (Internal_Failure _)) => SOME (Exn.Exn bug)
              | Exn.Exn (Auto_Fail _) => NONE
              | Exn.Exn e => Exn.reraise e)
 
-      val prf = if improved
-        then Par_List.get_some run_branch (
-            [ground,
-             hammer',
-             bare_hammer] @
-            fastforce_entries @
-            [simp,
-             smt])
-        else run_branch bare_hammer
+      (*Race.race, not Par_List.get_some: that one ends a race by an exception, which stays
+        for good in every lazy value that a loser is evaluating*)
+      val prf =
+        (if improved
+         then Race.race (map (apsnd (fn F => fn () => run_branch F)) (
+                [("ground", ground),
+                 ("hammer'", hammer'),
+                 ("bare_hammer", bare_hammer)] @
+                fastforce_entries @
+                [("simp", simp),
+                 ("smt", smt)]))
+              |> #winner |> Option.map #2
+         else run_branch bare_hammer)
+        |> Option.map Exn.release
 
    in case prf
    of SOME (prf, sequent') =>
