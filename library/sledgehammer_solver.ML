@@ -2213,12 +2213,16 @@ fun sledgehammer timeout_opt improved hasty kws override0 (ctxt,sequent) =
 
       (* The ONLY place the normaliser is installed: the exits of the search
          branches.  Anything that escapes a branch becomes engine vocabulary
-         here instead of blowing past every caller.  Only a stray TIMEOUT or a
-         verdict that the branch failed makes us try the next branch; anything
-         else, a stray THM or TERM too, is an Internal_Failure: a bug, which ends
-         the race as a proof does and goes straight up with its payload --
-         swallowing it would leave the user staring at "could not prove the goal"
-         for, say, a typo in auto_sledgehammer_params. *)
+         here instead of blowing past every caller.  A stray TIMEOUT or a
+         verdict that the branch failed makes us try the next branch, and so
+         does an interrupt of the branch's own, a breakdown included: run_branch
+         re-raises it, and Race.race takes it as the racer's own and goes on;
+         where no branch proves the goal the caller sees the search fail
+         (Auto_Fail).  Anything else, a stray THM or TERM too, is an
+         Internal_Failure: a bug, which ends the race as a proof does and goes
+         straight up with its payload -- swallowing it would leave the user
+         staring at "could not prove the goal" for, say, a typo in
+         auto_sledgehammer_params. *)
       fun run_branch F =
         case Exn.capture_body F of
           Exn.Res r => SOME (Exn.Res r)
