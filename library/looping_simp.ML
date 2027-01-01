@@ -2,6 +2,16 @@ signature LOOPING_SIMP = sig
   type config = {only_check_local: bool, ignore_cond: bool, local_ignore_cond: bool,
                  schematize_local_frees: bool}
   val simp_rule_may_loop : config -> Proof.context -> term -> bool
+
+  (* The simplifier's option simp_conditions_once off, where the Isabelle tree has
+     it (generic_mksimps).  With it on, a condition is proved once in a call of the
+     simplifier and its theorem or failure answers from then on; a simproc with a
+     state can answer differently the second time.  So every context that gets such
+     simprocs must be made with this function *)
+  val without_conditions_once : Proof.context -> Proof.context
+
+  (* simprocs that fire once each; add_once_simprocs adds them to a context without
+     conditions once, other users of thms_to_once_simprocs must do so themselves *)
   val thms_to_once_simprocs : Proof.context -> thm list -> simproc list
   val add_once_simprocs : thm list -> Proof.context -> Proof.context
 
@@ -153,8 +163,18 @@ fun thms_to_once_simprocs ctxt (thms: thm list) : simproc list =
       end handle TERM _ => NONE
   in map_filter I (map_index mk_once meta_rules) end
 
+val get_conditions_once =
+  @{optional_feature Raw_Simplifier.conditions_once :: \<open>bool Config.T\<close>}
+
+fun without_conditions_once ctxt =
+  (case get_conditions_once (Proof_Context.theory_of ctxt) of
+    SOME conditions_once => Config.put conditions_once false ctxt
+  | NONE => ctxt)
+
 fun add_once_simprocs thms ctxt =
-  fold Simplifier.add_proc (thms_to_once_simprocs ctxt thms) ctxt
+  (case thms_to_once_simprocs ctxt thms of
+    [] => ctxt
+  | simprocs => fold Simplifier.add_proc simprocs (without_conditions_once ctxt))
 
 fun split_looping_simps cfg ctxt facts =
   let

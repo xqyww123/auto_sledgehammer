@@ -149,6 +149,19 @@ ML_val \<open>
     aconv \<^term>\<open>af (ag aa)\<close>);
 \<close>
 
+text \<open>A condition that failed when a rule fired in it is proved anew once the rule is used up,
+  also where the simplifier has the option \<open>simp_conditions_once\<close>.\<close>
+
+axiomatization nf ng nh nk :: "nat \<Rightarrow> nat" and nP :: "nat \<Rightarrow> bool" and nb :: nat where
+  n_loop: "nf x = nf (ng x)" and n_fact: "nP (nf nb)" and n_cond: "nP (nf x) \<Longrightarrow> nh x = nk x"
+
+ML_val \<open>
+  val ctxt = \<^context> |> put_simpset HOL_basic_ss |> Simplifier.add_simps @{thms n_fact n_cond}
+    |> Looping_Simp.add_once_simprocs @{thms n_loop};
+  val _ = \<^assert> (Thm.term_of (Thm.rhs_of (Simplifier.rewrite ctxt \<^cterm>\<open>(nh nb, nh nb)\<close>))
+    aconv \<^term>\<open>(nh nb, nk nb)\<close>);
+\<close>
+
 text \<open>The proof of the condition at \<open>cf ?y\<close> instantiates \<open>?y\<close>, so the instance does not
   rewrite \<open>cf ?y\<close>; the rule is left for \<open>cf cb\<close>.\<close>
 
